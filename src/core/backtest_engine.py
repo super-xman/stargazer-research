@@ -403,6 +403,38 @@ class BacktestEngine:
         avg_stock_return_pct = cls._average([r.stock_return_pct for r in completed])
         avg_simulated_return_pct = cls._average([r.simulated_return_pct for r in completed])
 
+        excess_pairs = [
+            float(r.simulated_return_pct) - float(r.stock_return_pct)
+            for r in completed
+            if r.simulated_return_pct is not None and r.stock_return_pct is not None
+        ]
+        excess_return_pct = cls._average(excess_pairs)
+
+        long_completed = [r for r in completed if (r.position_recommendation or "") == "long"]
+        avg_long_return_pct = cls._average(
+            [
+                r.simulated_return_pct if r.simulated_return_pct is not None else r.stock_return_pct
+                for r in long_completed
+            ]
+        )
+
+        cash_returns = [
+            float(r.stock_return_pct)
+            for r in completed
+            if (r.position_recommendation or "") == "cash" and r.stock_return_pct is not None
+        ]
+        cash_avoid_count: Optional[int]
+        cash_avoid_rate_pct: Optional[float]
+        avg_cash_avoided_pct: Optional[float]
+        if cash_returns:
+            cash_avoid_count = sum(1 for val in cash_returns if val <= 0.0)
+            cash_avoid_rate_pct = round(cash_avoid_count / len(cash_returns) * 100, 2)
+            avg_cash_avoided_pct = cls._average([-val for val in cash_returns])
+        else:
+            cash_avoid_count = 0 if cash_count == 0 else None
+            cash_avoid_rate_pct = None
+            avg_cash_avoided_pct = None
+
         stop_applicable = [
             r
             for r in completed
@@ -454,6 +486,13 @@ class BacktestEngine:
 
         advice_breakdown = cls._compute_advice_breakdown(completed)
         diagnostics = cls._compute_diagnostics(results_list)
+        diagnostics["return_breakdown"] = {
+            "excess_return_pct": excess_return_pct,
+            "avg_long_return_pct": avg_long_return_pct,
+            "cash_avoid_count": cash_avoid_count,
+            "cash_avoid_rate_pct": cash_avoid_rate_pct,
+            "avg_cash_avoided_pct": avg_cash_avoided_pct,
+        }
 
         return {
             "scope": scope,
@@ -473,6 +512,11 @@ class BacktestEngine:
             "neutral_rate_pct": neutral_rate_pct,
             "avg_stock_return_pct": avg_stock_return_pct,
             "avg_simulated_return_pct": avg_simulated_return_pct,
+            "excess_return_pct": excess_return_pct,
+            "avg_long_return_pct": avg_long_return_pct,
+            "cash_avoid_count": cash_avoid_count,
+            "cash_avoid_rate_pct": cash_avoid_rate_pct,
+            "avg_cash_avoided_pct": avg_cash_avoided_pct,
             "stop_loss_trigger_rate": stop_loss_trigger_rate,
             "take_profit_trigger_rate": take_profit_trigger_rate,
             "ambiguous_rate": ambiguous_rate,

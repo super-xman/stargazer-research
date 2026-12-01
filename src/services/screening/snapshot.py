@@ -7,10 +7,13 @@ Fetches full-market real-time snapshots for screening.
 This is separate from single-stock realtime quotes.
 """
 
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import logging
 import json
 import os
 import random
+import re
 import threading
 import time
 from datetime import date, datetime, timezone, timedelta
@@ -21,6 +24,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+from data_provider.tencent_fetcher import IPv4PreferredHTTPAdapter, get_tencent_http_session
 from data_provider.tushare_fetcher import (
     TUSHARE_PERMISSION_COOLDOWN_SECONDS,
     _build_tushare_token_scope,
@@ -36,7 +40,13 @@ _EM_REQUEST_MIN_INTERVAL_SECONDS = 1.0
 _EM_REQUEST_JITTER_SECONDS = 0.3
 _SOURCE_HEALTH_FAILURE_THRESHOLD = 3
 _SOURCE_HEALTH_COOLDOWN_SECONDS = 5 * 60
-_SNAPSHOT_CALL_TIMEOUT_SECONDS = 60.0
+_SNAPSHOT_CALL_TIMEOUT_SECONDS = 25.0
+_TENCENT_QUOTE_ENDPOINT = "https://qt.gtimg.cn/q"
+_TENCENT_BATCH_SIZE = 100
+_TENCENT_MAX_WORKERS = 8
+_TENCENT_REQUEST_TIMEOUT_SECONDS = 8.0
+_CN_TIMEZONE = timezone(timedelta(hours=8))
+_ORIG_REQUESTS_GET = requests.get
 _EM_SESSION: requests.Session | None = None
 _EM_LAST_REQUEST_AT = 0.0
 _EM_LOCK = threading.Lock()
@@ -53,7 +63,9 @@ def fetch_cn_snapshot(source: str = "efinance") -> pd.DataFrame:
 
     Raises RuntimeError if the source is unavailable.
     """
-    if source == "sina":
+    if source == "tencent":
+        return _call_snapshot_wrapper(_fetch_tencent, source=source)
+    elif source == "sina":
         return _call_snapshot_wrapper(_fetch_sina, source=source)
     elif source == "efinance":
         return _call_snapshot_wrapper(_fetch_efinance, source=source)
@@ -301,11 +313,14 @@ def _write_last_good_snapshot(
     path = Path(path_like)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        created_at = datetime.now(timezone.utc).isoformat()
+        snapshot_trade_date = _infer_snapshot_trade_date(df, created_at=created_at)
         payload = {
             "version": _SNAPSHOT_CACHE_VERSION,
-            "created_at": datetime.now(timezone.utc).isoformat(),
+            "created_at": created_at,
             "metadata": {
                 "snapshot_source": str(df.attrs.get("snapshot_source", "")),
+                "snapshot_trade_date": snapshot_trade_date,
                 "source_priority": [
                     str(source).strip()
                     for source in (source_priority or [])
@@ -413,8 +428,15 @@ def _read_last_good_snapshot(
     cached.attrs["last_good_snapshot_source"] = str(
         metadata.get("snapshot_source", "")
     )
+    created_at_str = str(payload.get("created_at", ""))
     if isinstance(metadata, dict):
-        cached.attrs["last_good_created_at"] = str(payload.get("created_at", ""))
+        cached.attrs["last_good_created_at"] = created_at_str
+    trade_date = (
+        _normalize_trade_date(metadata.get("snapshot_trade_date"))
+        or _infer_snapshot_trade_date(cached, created_at=created_at_str)
+    )
+    if trade_date:
+        cached.attrs["snapshot_trade_date"] = trade_date
     if fresh:
         logger.info(
             "Using fresh snapshot cache %s: age_hours=%s rows=%d",
@@ -447,6 +469,270 @@ def _parse_created_at(value: str) -> datetime | None:
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
+
+
+def _normalize_trade_date(value: object) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    match = re.match(r"^(\d{4})-(\d{2})-(\d{2})", text)
+    if match:
+        return f"{match.group(1)}-{match.group(2)}-{match.group(3)}"
+    compact = re.match(r"^(\d{4})(\d{2})(\d{2})", text)
+    if compact:
+        return f"{compact.group(1)}-{compact.group(2)}-{compact.group(3)}"
+    return ""
+
+
+def _infer_snapshot_trade_date(df: pd.DataFrame, *, created_at: str = "") -> str:
+    attr_date = _normalize_trade_date(df.attrs.get("snapshot_trade_date"))
+    if attr_date:
+        return attr_date
+    for col in ("MAX_TRADE_DATE", "trade_date", "date"):
+        if col not in df.columns:
+            continue
+        series = df[col].dropna().astype(str).map(_normalize_trade_date)
+        valid = [item for item in series.tolist() if item]
+        if valid:
+            return max(valid)
+    parsed = _parse_created_at(created_at)
+    if parsed is not None:
+        return parsed.astimezone(_CN_TIMEZONE).date().isoformat()
+    return ""
+
+
+def _is_cn_a_share_symbol(code: str, exchange: str) -> bool:
+    if not (code.isdigit() and len(code) == 6):
+        return False
+    ex = exchange.lower()
+    if ex == "sh":
+        return code.startswith(("60", "688", "689"))
+    if ex == "sz":
+        return code.startswith(("00", "30"))
+    if ex == "bj":
+        return code.startswith(("43", "83", "87", "920"))
+    return False
+
+
+def _to_tencent_a_share_symbol(raw_code: object) -> str:
+    text = str(raw_code or "").strip().upper()
+    if not text:
+        return ""
+    if "." in text:
+        base, suffix = text.rsplit(".", 1)
+        ex = suffix.lower()
+        if ex == "ss":
+            ex = "sh"
+        if _is_cn_a_share_symbol(base, ex):
+            return f"{ex}{base}"
+        return ""
+    if len(text) == 8 and text[:2] in {"SH", "SZ", "BJ"}:
+        ex = text[:2].lower()
+        base = text[2:]
+        if _is_cn_a_share_symbol(base, ex):
+            return f"{ex}{base}"
+        return ""
+    if text.isdigit() and len(text) == 6:
+        if text.startswith(("60", "688", "689")):
+            return f"sh{text}"
+        if text.startswith(("00", "30")):
+            return f"sz{text}"
+        if text.startswith(("43", "83", "87", "920")):
+            return f"bj{text}"
+    return ""
+
+
+def _load_cn_tencent_symbols() -> list[str]:
+    """Load CN A-share Tencent symbols from the local stock index (plus last-good cache)."""
+    from src.data.stock_index_loader import get_stock_index_candidate_paths
+
+    symbols: list[str] = []
+    seen: set[str] = set()
+
+    def _add(sym: str) -> None:
+        if sym and sym not in seen:
+            seen.add(sym)
+            symbols.append(sym)
+
+    for index_path in get_stock_index_candidate_paths():
+        if not index_path.is_file():
+            continue
+        try:
+            raw_items = json.loads(index_path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Failed to read stock index %s for tencent snapshot: %s", index_path, exc)
+            continue
+        if not isinstance(raw_items, list):
+            continue
+        for item in raw_items:
+            if not isinstance(item, list) or not item:
+                continue
+            _add(_to_tencent_a_share_symbol(item[0]))
+        if symbols:
+            break
+
+    # Supplement newly listed codes from the last-good snapshot cache if present.
+    cache_candidates = [
+        Path(os.getenv("SCREENING_FALLBACK_SNAPSHOT_PATH", "").strip())
+        if os.getenv("SCREENING_FALLBACK_SNAPSHOT_PATH", "").strip()
+        else None,
+        Path(os.getenv("SCREENING_DATA_DIR", "").strip()) / "snapshot.last_good.json"
+        if os.getenv("SCREENING_DATA_DIR", "").strip()
+        else None,
+        Path("data") / "screening" / "snapshot.last_good.json",
+    ]
+    for cache_path in cache_candidates:
+        if cache_path is None or not cache_path.is_file():
+            continue
+        try:
+            payload = json.loads(cache_path.read_text(encoding="utf-8"))
+            frame = payload.get("frame") if isinstance(payload, dict) else None
+            columns = frame.get("columns") if isinstance(frame, dict) else None
+            data = frame.get("data") if isinstance(frame, dict) else None
+            if isinstance(columns, list) and isinstance(data, list) and "code" in columns:
+                code_idx = columns.index("code")
+                for row in data:
+                    if isinstance(row, list) and code_idx < len(row):
+                        _add(_to_tencent_a_share_symbol(row[code_idx]))
+            break
+        except Exception:  # noqa: BLE001
+            continue
+
+    return symbols
+
+
+def _parse_float_token(raw: object) -> float | None:
+    text = str(raw or "").strip()
+    if not text or text in {"-", "--", "nan", "NaN", "None"}:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _parse_tencent_quote_payload(text: str) -> tuple[list[dict[str, object]], list[str]]:
+    rows: list[dict[str, object]] = []
+    dates: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or '="' not in line:
+            continue
+        start = line.find('="')
+        end = line.rfind('"')
+        if start == -1 or end <= start + 2:
+            continue
+        parts = line[start + 2 : end].split("~")
+        if len(parts) < 50:
+            continue
+        code = parts[2].strip()
+        name = parts[1].strip()
+        price = _parse_float_token(parts[3])
+        if not code or price is None or price <= 0:
+            continue
+        amount_wan = _parse_float_token(parts[37])
+        circ_mv_yi = _parse_float_token(parts[44])
+        total_mv_yi = _parse_float_token(parts[45])
+        trade_date = _normalize_trade_date(parts[30])
+        if trade_date:
+            dates.append(trade_date)
+        rows.append(
+            {
+                "code": code,
+                "name": name,
+                "price": price,
+                "change_pct": _parse_float_token(parts[32]),
+                "amount": amount_wan * 10000.0 if amount_wan is not None else None,
+                "turnover_rate": _parse_float_token(parts[38]),
+                "pe_ratio": _parse_float_token(parts[39]),
+                "circ_mv": circ_mv_yi * 1e8 if circ_mv_yi is not None else None,
+                "total_mv": total_mv_yi * 1e8 if total_mv_yi is not None else None,
+                "pb_ratio": _parse_float_token(parts[46]),
+                "volume_ratio": _parse_float_token(parts[49]),
+            }
+        )
+    return rows, dates
+
+
+def _fetch_tencent() -> pd.DataFrame:
+    """Fetch A-share full-market snapshot via Tencent qt.gtimg.cn batch quotes."""
+    symbols = _load_cn_tencent_symbols()
+    if not symbols:
+        raise RuntimeError("tencent snapshot symbol list is empty")
+
+    batches = [
+        symbols[i : i + _TENCENT_BATCH_SIZE]
+        for i in range(0, len(symbols), _TENCENT_BATCH_SIZE)
+    ]
+    headers = {
+        "Referer": "https://finance.qq.com",
+        "User-Agent": "Mozilla/5.0",
+    }
+    use_patched_get = requests.get is not _ORIG_REQUESTS_GET
+
+    def fetch_batch(batch: list[str]) -> tuple[list[dict[str, object]], list[str]]:
+        url = f"{_TENCENT_QUOTE_ENDPOINT}={','.join(batch)}"
+        if use_patched_get:
+            resp = requests.get(url, headers=headers, timeout=_TENCENT_REQUEST_TIMEOUT_SECONDS)
+        else:
+            resp = get_tencent_http_session().get(
+                url,
+                headers=headers,
+                timeout=_TENCENT_REQUEST_TIMEOUT_SECONDS,
+            )
+        resp.raise_for_status()
+        resp.encoding = "gbk"
+        return _parse_tencent_quote_payload(resp.text)
+
+    all_rows: list[dict[str, object]] = []
+    all_dates: list[str] = []
+    failed_batches = 0
+    last_error: BaseException | None = None
+
+    worker_count = min(_TENCENT_MAX_WORKERS, len(batches))
+    if worker_count <= 1:
+        for batch in batches:
+            try:
+                rows, dates = fetch_batch(batch)
+                all_rows.extend(rows)
+                all_dates.extend(dates)
+            except Exception as exc:  # noqa: BLE001
+                failed_batches += 1
+                last_error = exc
+    else:
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = [executor.submit(fetch_batch, batch) for batch in batches]
+            for future in as_completed(futures):
+                try:
+                    rows, dates = future.result()
+                    all_rows.extend(rows)
+                    all_dates.extend(dates)
+                except Exception as exc:  # noqa: BLE001
+                    failed_batches += 1
+                    last_error = exc
+
+    if not all_rows:
+        if last_error is not None:
+            raise RuntimeError(f"tencent snapshot failed: {last_error}") from last_error
+        raise RuntimeError("tencent returned empty data")
+
+    if failed_batches > 0:
+        logger.warning(
+            "Tencent snapshot completed with %d/%d failed batches (%d rows)",
+            failed_batches,
+            len(batches),
+            len(all_rows),
+        )
+
+    df = pd.DataFrame(all_rows)
+    df = df.drop_duplicates(subset=["code"], keep="first")
+    normalized = _normalize(df, source="tencent")
+    if all_dates:
+        counts = Counter(all_dates)
+        threshold = max(1, len(all_dates) // 20)
+        plausible = [day for day, cnt in counts.items() if cnt >= threshold]
+        normalized.attrs["snapshot_trade_date"] = max(plausible) if plausible else counts.most_common(1)[0][0]
+    return normalized
 
 
 def _fetch_efinance() -> pd.DataFrame:
@@ -483,34 +769,46 @@ def _fetch_sina() -> pd.DataFrame:
     # pagination round trips without changing the response contract.
     page_size = 100
     all_items = []
-    while True:
-        resp = requests.get(
-            url,
-            params={
-                "page": page,
-                "num": page_size,
-                "sort": "symbol",
-                "asc": 1,
-                "node": "hs_a",
-                "symbol": "",
-                "_s_r_a": "page",
-            },
-            headers={
-                "User-Agent": "Mozilla/5.0",
-                "Referer": "https://vip.stock.finance.sina.com.cn/mkt/",
-            },
-            timeout=15,
-        )
-        resp.raise_for_status()
-        items = resp.json()
-        if not isinstance(items, list):
-            raise RuntimeError("sina snapshot returned malformed data")
-        if not items:
-            break
-        all_items.extend(items)
-        if len(items) < page_size:
-            break
-        page += 1
+    use_patched_get = requests.get is not _ORIG_REQUESTS_GET
+    session: requests.Session | None = None
+    if not use_patched_get:
+        session = requests.Session()
+        adapter = IPv4PreferredHTTPAdapter(pool_connections=4, pool_maxsize=8)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+    try:
+        while True:
+            requester = requests.get if use_patched_get else session.get
+            resp = requester(
+                url,
+                params={
+                    "page": page,
+                    "num": page_size,
+                    "sort": "symbol",
+                    "asc": 1,
+                    "node": "hs_a",
+                    "symbol": "",
+                    "_s_r_a": "page",
+                },
+                headers={
+                    "User-Agent": "Mozilla/5.0",
+                    "Referer": "https://vip.stock.finance.sina.com.cn/mkt/",
+                },
+                timeout=15,
+            )
+            resp.raise_for_status()
+            items = resp.json()
+            if not isinstance(items, list):
+                raise RuntimeError("sina snapshot returned malformed data")
+            if not items:
+                break
+            all_items.extend(items)
+            if len(items) < page_size:
+                break
+            page += 1
+    finally:
+        if session is not None:
+            session.close()
     if not all_items:
         raise RuntimeError("sina returned empty data")
     df = pd.DataFrame(all_items)
@@ -661,7 +959,11 @@ def _fetch_tushare() -> pd.DataFrame:
     if daily_basic is None or daily_basic.empty:
         raise RuntimeError(f"tushare daily_basic returned empty data for {trade_date}")
 
-    return _prepare_tushare_snapshot(daily, daily_basic, stock_basic)
+    normalized = _prepare_tushare_snapshot(daily, daily_basic, stock_basic)
+    formatted_trade_date = _normalize_trade_date(trade_date)
+    if formatted_trade_date:
+        normalized.attrs["snapshot_trade_date"] = formatted_trade_date
+    return normalized
 
 
 def _configure_tushare_client(pro: object, *, token: str) -> None:
@@ -796,6 +1098,20 @@ def _normalize(df: pd.DataFrame, source: str) -> pd.DataFrame:
             "turnover_rate": ["TURNOVERRATE"],
             "industry": ["INDUSTRY", "INDUSTRY_NAME", "BOARD_NAME"],
             "concepts": ["CONCEPT", "CONCEPT_NAME", "THEME_NAME"],
+        }
+    elif source == "tencent":
+        standard_cols = {
+            "code": ["code"],
+            "name": ["name"],
+            "price": ["price"],
+            "change_pct": ["change_pct"],
+            "amount": ["amount"],
+            "total_mv": ["total_mv"],
+            "circ_mv": ["circ_mv"],
+            "pe_ratio": ["pe_ratio"],
+            "pb_ratio": ["pb_ratio"],
+            "volume_ratio": ["volume_ratio"],
+            "turnover_rate": ["turnover_rate"],
         }
     elif source == "tushare":
         standard_cols = {

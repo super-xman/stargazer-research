@@ -73,6 +73,50 @@ class BacktestResultItem(BaseModel):
     simulated_exit_price: Optional[float] = None
     simulated_exit_reason: Optional[str] = None
     simulated_return_pct: Optional[float] = None
+    report_type: Optional[str] = None
+    skills: Optional[List[str]] = None
+
+
+class PendingBacktestItem(BaseModel):
+    analysis_history_id: int
+    code: str
+    stock_name: Optional[str] = None
+    analysis_date: Optional[str] = None
+    eval_window_days: int
+    elapsed_trading_days: int = 0
+    remaining_trading_days: int = 0
+    operation_advice: Optional[str] = None
+    action_label: Optional[str] = None
+    trend_prediction: Optional[str] = None
+    position_recommendation: Optional[str] = None
+    report_type: Optional[str] = None
+    skills: Optional[List[str]] = None
+    start_price: Optional[float] = None
+    latest_close: Optional[float] = None
+    floating_return_pct: Optional[float] = None
+
+
+class FrameworkPerformanceItem(BaseModel):
+    id: str
+    total_count: int = 0
+    completed_count: int = 0
+    insufficient_count: int = 0
+    long_count: int = 0
+    cash_count: int = 0
+    win_count: int = 0
+    loss_count: int = 0
+    neutral_count: int = 0
+    direction_accuracy_pct: Optional[float] = None
+    win_rate_pct: Optional[float] = None
+    avg_stock_return_pct: Optional[float] = None
+    avg_simulated_return_pct: Optional[float] = None
+    excess_return_pct: Optional[float] = None
+    avg_long_return_pct: Optional[float] = None
+    cash_avoid_count: Optional[int] = None
+    cash_avoid_rate_pct: Optional[float] = None
+    avg_cash_avoided_pct: Optional[float] = None
+    stop_loss_trigger_rate: Optional[float] = None
+    take_profit_trigger_rate: Optional[float] = None
 
 
 class BacktestResultsResponse(BaseModel):
@@ -80,6 +124,7 @@ class BacktestResultsResponse(BaseModel):
     page: int
     limit: int
     items: List[BacktestResultItem] = Field(default_factory=list)
+    pending_items: List[PendingBacktestItem] = Field(default_factory=list)
 
 
 class PerformanceMetrics(BaseModel):
@@ -103,11 +148,17 @@ class PerformanceMetrics(BaseModel):
     neutral_rate_pct: Optional[float] = None
     avg_stock_return_pct: Optional[float] = None
     avg_simulated_return_pct: Optional[float] = None
+    excess_return_pct: Optional[float] = None
+    avg_long_return_pct: Optional[float] = None
+    cash_avoid_count: Optional[int] = None
+    cash_avoid_rate_pct: Optional[float] = None
+    avg_cash_avoided_pct: Optional[float] = None
 
     stop_loss_trigger_rate: Optional[float] = None
     take_profit_trigger_rate: Optional[float] = None
     ambiguous_rate: Optional[float] = None
     avg_days_to_first_hit: Optional[float] = None
 
+    framework_breakdown: List[FrameworkPerformanceItem] = Field(default_factory=list)
     advice_breakdown: Dict[str, Any] = Field(default_factory=dict)
     diagnostics: Dict[str, Any] = Field(default_factory=dict)

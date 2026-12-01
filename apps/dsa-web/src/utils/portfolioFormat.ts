@@ -4,10 +4,70 @@ import type {
   PortfolioFxRefreshResponse,
   PortfolioImportCommitResponse,
   PortfolioImportParseResponse,
+  PortfolioMarket,
   PortfolioPositionItem,
   PortfolioSide,
 } from '../types/portfolio';
 import { toDateInputValue } from './format';
+
+export const PORTFOLIO_CURRENCIES = ['CNY', 'HKD', 'USD', 'JPY', 'KRW', 'TWD'] as const;
+
+export function detectMarketFromStockCode(rawCode: string): PortfolioMarket | null {
+  const code = rawCode.trim().toUpperCase();
+  if (!code) return null;
+
+  if (code.startsWith('HK') || code.endsWith('.HK')) {
+    const digits = code.startsWith('HK') ? code.slice(2) : code.slice(0, -3);
+    if (/^\d{1,5}$/.test(digits)) return 'hk';
+  }
+  if (/^\d{5}$/.test(code)) {
+    return 'hk';
+  }
+
+  if (/^\d{4,5}\.T$/.test(code)) return 'jp';
+  if (/^\d{6}\.(KS|KQ)$/.test(code)) return 'kr';
+  if (/^\d{4,6}\.(TW|TWO)$/.test(code)) return 'tw';
+
+  if (/^(SH|SZ|BJ)\.?\d{6}$/.test(code) || /^\d{6}\.(SH|SS|SZ|BJ)$/.test(code) || /^\d{6}$/.test(code)) {
+    return 'cn';
+  }
+
+  if (/^[A-Z]{1,5}(\.[A-Z]{1,2})?$/.test(code)) {
+    return 'us';
+  }
+
+  return null;
+}
+
+export function getDefaultCurrencyForMarket(market: PortfolioMarket | null | undefined): string {
+  switch (market) {
+    case 'hk':
+      return 'HKD';
+    case 'us':
+      return 'USD';
+    case 'jp':
+      return 'JPY';
+    case 'kr':
+      return 'KRW';
+    case 'tw':
+      return 'TWD';
+    default:
+      return 'CNY';
+  }
+}
+
+export function formatMarketLabel(market: string | null | undefined, language: 'zh' | 'en' = 'zh'): string {
+  const norm = (market || '').trim().toLowerCase();
+  const labels: Record<string, { zh: string; en: string }> = {
+    cn: { zh: 'A股', en: 'CN' },
+    hk: { zh: '港股', en: 'HK' },
+    us: { zh: '美股', en: 'US' },
+    jp: { zh: '日股', en: 'JP' },
+    kr: { zh: '韩股', en: 'KR' },
+    tw: { zh: '台股', en: 'TW' },
+  };
+  return labels[norm]?.[language] ?? (norm ? norm.toUpperCase() : '--');
+}
 
 export type FxRefreshFeedback = {
   tone: 'neutral' | 'success' | 'warning';

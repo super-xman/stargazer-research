@@ -26,7 +26,7 @@ gh issue view <number> --repo ZhuLinsen/daily_stock_analysis --comments
 - 阅读相关源码、配置、测试、工作流与文档，不凭 issue 描述直接下结论。
 - 回答 4 个核心问题：版本是否明确、问题是否真实可验证、是否属于仓库责任边界、是否值得立即处理。
 - 区分：真实代码 bug / 配置或环境问题 / 使用方式问题 / 外部数据源或三方依赖问题 / 已在主干修复。
-- 明确排查受影响模块与运行路径（本地 CLI / Docker / GitHub Actions / API / Web / Desktop）。
+- 明确排查受影响模块与运行路径（本地 CLI / Docker / GitHub Actions / API / Web / Android）。
 
 ## Step 3: 输出格式
 
@@ -48,7 +48,7 @@ gh issue view <number> --repo ZhuLinsen/daily_stock_analysis --comments
 
 ## 3. 影响面
 - 受影响模块与既有运行时文件：
-- 受影响运行路径（本地 / Docker / GitHub Actions / API / Web / Desktop）：
+- 受影响运行路径（本地 / Docker / GitHub Actions / API / Web / Android）：
 - 是否涉及配置/环境变量、UI/Web、报告结构、通知或持久化变更：
 
 ## 4. 处置建议

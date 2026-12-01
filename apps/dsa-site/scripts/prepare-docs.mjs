@@ -20,7 +20,6 @@ export const SOURCE_ROUTE_MAP = {
   'docs/README_CHT.md': '/',
   'docs/INDEX.md': '/docs/',
   'docs/INDEX_EN.md': '/en/docs/',
-  'docs/beginner-client-setup.md': '/docs/getting-started/beginner-client/',
   'docs/market-support.md': '/docs/features/market-support/',
   'docs/decision-signals.md': '/docs/features/decision-signals/',
   'strategies/README.md': '/docs/features/strategies/',
@@ -49,7 +48,6 @@ export const SOURCE_ROUTE_MAP = {
   'docs/DEPLOY_EN.md': '/en/docs/deployment/docker/',
   'docs/docker/zeabur-deployment.md': '/docs/deployment/zeabur/',
   'docs/deploy-webui-cloud.md': '/docs/deployment/cloud-webui/',
-  'docs/desktop-package.md': '/docs/deployment/desktop-package/',
   'docs/FAQ.md': '/docs/deployment/faq/',
   'docs/FAQ_EN.md': '/en/docs/deployment/faq/',
   'docs/data-center-diagnostics.md': '/docs/reference/data-center/',
@@ -63,12 +61,6 @@ export const SOURCE_ROUTE_MAP = {
 };
 
 export const SYNC_SPECS = [
-  {
-    target: 'docs/getting-started/beginner-client.md',
-    sources: ['docs/beginner-client-setup.md'],
-    title: '小白桌面客户端安装与配置',
-    description: '面向非技术用户的桌面客户端下载、AI Key 与自选股配置指南。',
-  },
   {
     target: 'docs/features/market-support.md',
     sources: ['docs/market-support.md'],
@@ -210,12 +202,6 @@ export const SYNC_SPECS = [
     sources: ['docs/deploy-webui-cloud.md'],
     title: '云服务器 WebUI 安全访问',
     description: '公网服务器暴露 WebUI 时的反向代理、HTTPS 与管理员鉴权配置。',
-  },
-  {
-    target: 'docs/deployment/desktop-package.md',
-    sources: ['docs/desktop-package.md'],
-    title: '桌面客户端打包说明',
-    description: 'Electron + React UI 跨平台桌面客户端构建、签名与发版流程。',
   },
   {
     target: 'docs/deployment/faq.md',

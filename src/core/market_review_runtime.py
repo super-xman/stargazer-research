@@ -106,6 +106,7 @@ def build_market_review_runtime(
                 False,
             ),
             searxng_timeout_seconds=getattr(config, "searxng_timeout_seconds", None),
+            free_news_search_enabled=getattr(config, "free_news_search_enabled", False),
             news_max_age_days=getattr(config, "news_max_age_days", 3),
             news_strategy_profile=getattr(config, "news_strategy_profile", "short"),
         )

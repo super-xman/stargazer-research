@@ -782,6 +782,31 @@ def _normalize_market_review_heading(value: Any) -> str:
     return " ".join(value.lstrip("#").strip().lower().split())
 
 
+def _extract_primary_market_light(
+    market_light_snapshots: Optional[Dict[str, Dict[str, Any]]],
+    market_review_payload: Optional[Dict[str, Any]],
+    region: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    if isinstance(market_light_snapshots, dict) and market_light_snapshots:
+        region_tokens = [
+            tok.strip().lower()
+            for tok in str(region or "").split(",")
+            if tok.strip()
+        ]
+        for preferred in [*region_tokens, "cn", "us", "hk"]:
+            cand = market_light_snapshots.get(preferred)
+            if isinstance(cand, dict):
+                return cand
+        for cand in market_light_snapshots.values():
+            if isinstance(cand, dict):
+                return cand
+    if isinstance(market_review_payload, dict):
+        ml = market_review_payload.get("market_light")
+        if isinstance(ml, dict):
+            return ml
+    return None
+
+
 def _persist_market_review_history(
     *,
     review_report: str,
@@ -797,24 +822,47 @@ def _persist_market_review_history(
         from src.storage import DatabaseManager
 
         report_language = normalize_report_language(getattr(config, "report_language", "zh"))
-        summary = _summarize_market_review(review_report, report_language)
+        primary_light = _extract_primary_market_light(
+            market_light_snapshots=market_light_snapshots,
+            market_review_payload=market_review_payload,
+            region=region,
+        )
+        summary = _summarize_market_review(
+            review_report,
+            report_language,
+            primary_light=primary_light,
+        )
         if report_language == "en":
             stock_name = "Market Review"
-            operation_advice = "View review"
-            trend_prediction = "Market review"
+            default_trend = "Neutral"
         elif report_language == "ko":
             stock_name = "시황 리뷰"
-            operation_advice = "리뷰 보기"
-            trend_prediction = "시황 리뷰"
+            default_trend = "중립"
         else:
             stock_name = "大盘复盘"
-            operation_advice = "查看复盘"
-            trend_prediction = "大盘复盘"
+            default_trend = "中性"
+
+        sentiment_score = 50
+        operation_advice = ""
+        trend_prediction = default_trend
+        if isinstance(primary_light, dict):
+            raw_score = primary_light.get("score")
+            if raw_score is not None and not isinstance(raw_score, bool):
+                try:
+                    sentiment_score = max(0, min(100, int(float(raw_score))))
+                except (TypeError, ValueError):
+                    pass
+            label = str(primary_light.get("label") or "").strip()
+            if label:
+                operation_advice = label
+            temp_label = str(primary_light.get("temperature_label") or "").strip()
+            if temp_label:
+                trend_prediction = temp_label
 
         result = AnalysisResult(
             code=MARKET_REVIEW_HISTORY_CODE,
             name=stock_name,
-            sentiment_score=50,
+            sentiment_score=sentiment_score,
             trend_prediction=trend_prediction,
             operation_advice=operation_advice,
             analysis_summary=summary,
@@ -949,11 +997,42 @@ def _build_market_review_context_overview(
     }
 
 
-def _summarize_market_review(review_report: str, report_language: str) -> str:
+_GENERIC_MARKET_REVIEW_HEADING_RE = re.compile(
+    r"^(?:(?:\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?\s*)?(?:🎯\s*)?(?:大盘复盘|市场复盘|今日大盘|市场概况|Market\s*Review|시황\s*리뷰)(?:报告)?|(?:[一二三四五六七八九十\d]+[、.．)\s]+)?(?:盘面总览|市场概览|指数表现|今日盘面|板块表现|市场综述|核心结论))$",
+    re.IGNORECASE,
+)
+
+
+def _summarize_market_review(
+    review_report: str,
+    report_language: str,
+    *,
+    primary_light: Optional[Dict[str, Any]] = None,
+) -> str:
+    if isinstance(primary_light, dict):
+        reasons = primary_light.get("reasons")
+        first_reason = (
+            str(reasons[0]).strip()
+            if isinstance(reasons, list) and reasons and str(reasons[0] or "").strip()
+            else ""
+        )
+        guidance = str(primary_light.get("guidance") or "").strip()
+        light_summary = " · ".join([part for part in (first_reason, guidance) if part])
+    else:
+        light_summary = ""
+
     for line in (review_report or "").splitlines():
-        text = line.strip().lstrip("#").strip()
-        if text and not text.startswith("---") and not text.startswith(">"):
+        raw_line = line.strip()
+        if not raw_line or raw_line.startswith("---") or raw_line.startswith(">") or raw_line.startswith("[dsa-"):
+            continue
+        if raw_line.startswith("#"):
+            continue
+        text = raw_line.lstrip("#").strip()
+        if text and not _GENERIC_MARKET_REVIEW_HEADING_RE.match(text):
             return text[:200]
+
+    if light_summary:
+        return light_summary[:200]
     if report_language == "en":
         return "Market review report generated."
     if report_language == "ko":

@@ -51,6 +51,7 @@ _STOCK_CODE_CANDIDATES_CACHE: Dict[str, tuple[str, ...]] | None = None
 _ACTIVE_INDEX_ROWS_CACHE: list | None = None
 _CHAT_INDEX_PAYLOAD_CACHE: list | None = None
 _CHAT_STOCK_LOOKUP_CACHE: dict | None = None
+_STOCK_SEARCH_ENTRIES_CACHE: list | None = None
 _REMOTE_INDEX_VALIDITY_CACHE: tuple[Path, float, int, bool] | None = None
 _STOCK_INDEX_CACHE_LOCK = RLock()
 
@@ -503,6 +504,9 @@ def _load_active_index_rows() -> list:
         return _ACTIVE_INDEX_ROWS_CACHE
 
 
+_HK_LISTING_SUFFIX_RE = re.compile(r"-(?:SW|SS|S|W|B|P|R)$", re.IGNORECASE)
+
+
 def get_chat_stock_lookup() -> dict:
     """Read-only name/code lookup over the existing selected, validated payload.
 
@@ -529,8 +533,17 @@ def get_chat_stock_lookup() -> dict:
             aliases = [alias for alias in row[5] if isinstance(alias, str)]
             # Search aliases are not universally name aliases. Code-shaped
             # aliases must not introduce a second name-confirmation route.
-            for label in [name] + [alias for alias in aliases if not is_code_like(alias)
-                                    and not _EXPLICIT_INDEX_ALIAS_RE.fullmatch(alias.casefold())]:
+            extra_names: list[str] = []
+            market_code = str(row[6]).strip().upper() if len(row) > 6 else ""
+            if (market_code == "HK" or code.upper().endswith(".HK")) and identity[2] == "stock":
+                stripped_hk = _HK_LISTING_SUFFIX_RE.sub("", name).strip()
+                if stripped_hk and stripped_hk != name and len(stripped_hk) >= 2 and not is_code_like(stripped_hk):
+                    extra_names.append(stripped_hk)
+            for label in [name] + extra_names + [
+                alias for alias in aliases
+                if not is_code_like(alias)
+                and not _EXPLICIT_INDEX_ALIAS_RE.fullmatch(alias.casefold())
+            ]:
                 key = unicodedata.normalize("NFKC", label).strip().casefold()
                 if key:
                     names.setdefault(key, set()).add(identity)
@@ -701,11 +714,230 @@ def _validate_index_rows_semantics(rows: list, non_index_rows: list | None = Non
             resolver_map[norm_key] = canonical
 
 
+_MARKET_CURRENCY_MAP: Dict[str, str] = {
+    "cn": "CNY",
+    "hk": "HKD",
+    "us": "USD",
+    "jp": "JPY",
+    "kr": "KRW",
+    "tw": "TWD",
+}
+
+
+def _normalize_search_symbol(canonical_code: str, display_code: str, market: str, asset_type: str) -> str:
+    mkt = market.lower()
+    disp = str(display_code or canonical_code or "").strip().upper()
+    canon = str(canonical_code or "").strip().upper()
+    if asset_type == "index":
+        return str(canonical_code or display_code or "").strip()
+    if mkt == "hk":
+        digits = disp
+        if digits.startswith("HK"):
+            digits = digits[2:]
+        if digits.endswith(".HK"):
+            digits = digits[:-3]
+        if digits.isdigit() and 1 <= len(digits) <= 5:
+            return f"HK{digits.zfill(5)}"
+    if mkt == "cn":
+        if "." in canon:
+            base = canon.split(".", 1)[0]
+            if base.isdigit() and len(base) == 6:
+                return base
+        if disp.isdigit() and len(disp) == 6:
+            return disp
+    return disp or canon
+
+
+def _load_stock_search_entries() -> list:
+    global _STOCK_SEARCH_ENTRIES_CACHE
+    with _STOCK_INDEX_CACHE_LOCK:
+        if _STOCK_SEARCH_ENTRIES_CACHE is not None:
+            return _STOCK_SEARCH_ENTRIES_CACHE
+
+        entries: list = []
+        index_path = find_existing_stock_index_path()
+        if index_path is not None:
+            try:
+                raw_items = _load_stock_index_payload(index_path)
+            except Exception as exc:
+                logger.warning("Failed to load stock index for search (%s): %s", index_path, exc)
+                raw_items = []
+            for row in raw_items:
+                if not isinstance(row, list) or len(row) < 8:
+                    continue
+                if len(row) > 8 and row[8] is False:
+                    continue
+                canonical_code = str(row[0] or "").strip()
+                display_code = str(row[1] or canonical_code).strip()
+                name = str(row[2] or "").strip()
+                if not canonical_code or not name:
+                    continue
+                pinyin_full = str(row[3] or "").strip().lower()
+                pinyin_abbr = str(row[4] or "").strip().lower()
+                raw_aliases = row[5] if isinstance(row[5], list) else []
+                aliases = [str(a).strip().lower() for a in raw_aliases if str(a).strip()]
+                market = str(row[6] or "cn").strip().lower()
+                asset_type = str(row[7] or "stock").strip().lower()
+                priority = int(row[9]) if len(row) > 9 and isinstance(row[9], (int, float)) else 100
+                symbol = _normalize_search_symbol(canonical_code, display_code, market, asset_type)
+                code_keys = {
+                    canonical_code.lower(),
+                    display_code.lower(),
+                    symbol.lower(),
+                }
+                if market == "hk" and symbol.upper().startswith("HK"):
+                    bare = symbol[2:].lstrip("0") or "0"
+                    code_keys.add(symbol[2:].lower())
+                    code_keys.add(bare.lower())
+                entries.append(
+                    (
+                        symbol,
+                        canonical_code,
+                        display_code,
+                        name,
+                        name.lower(),
+                        pinyin_full,
+                        pinyin_abbr,
+                        aliases,
+                        code_keys,
+                        market,
+                        _MARKET_CURRENCY_MAP.get(market, "CNY"),
+                        asset_type,
+                        priority,
+                    )
+                )
+
+        if not entries:
+            from src.data.stock_mapping import STOCK_NAME_MAP
+
+            for code, name in STOCK_NAME_MAP.items():
+                sym = str(code).strip().upper()
+                mkt = "hk" if sym.startswith("HK") else ("cn" if sym.isdigit() and len(sym) == 6 else "us")
+                entries.append(
+                    (
+                        sym,
+                        sym,
+                        sym,
+                        str(name),
+                        str(name).lower(),
+                        "",
+                        "",
+                        [],
+                        {sym.lower()},
+                        mkt,
+                        _MARKET_CURRENCY_MAP.get(mkt, "CNY"),
+                        "stock",
+                        100,
+                    )
+                )
+
+        _STOCK_SEARCH_ENTRIES_CACHE = entries
+        return entries
+
+
+def search_stocks(query: str, limit: int = 8) -> list[dict]:
+    """Search global stocks/ETFs/indices by code, Chinese/English name, alias, or pinyin."""
+    q = unicodedata.normalize("NFKC", str(query or "")).strip()
+    if not q:
+        return []
+    q_lower = q.lower()
+    capped_limit = max(1, min(int(limit), 30))
+    entries = _load_stock_search_entries()
+
+    scored: list[tuple[int, int, int, str, dict]] = []
+    for (
+        symbol,
+        canonical_code,
+        display_code,
+        name,
+        name_lower,
+        pinyin_full,
+        pinyin_abbr,
+        aliases,
+        code_keys,
+        market,
+        currency,
+        asset_type,
+        priority,
+    ) in entries:
+        rank: Optional[int] = None
+        if q_lower in code_keys:
+            rank = 0
+        elif q_lower == name_lower or q_lower in aliases:
+            rank = 1
+        elif any(ck.startswith(q_lower) for ck in code_keys):
+            rank = 2
+        elif name_lower.startswith(q_lower) or any(a.startswith(q_lower) for a in aliases):
+            rank = 3
+        elif q_lower in name_lower or any(q_lower in a for a in aliases):
+            rank = 4
+        elif pinyin_abbr and pinyin_abbr.startswith(q_lower):
+            rank = 5
+        elif pinyin_full and pinyin_full.startswith(q_lower):
+            rank = 6
+        elif len(q_lower) >= 2 and (
+            (pinyin_abbr and q_lower in pinyin_abbr)
+            or (pinyin_full and q_lower in pinyin_full)
+        ):
+            rank = 7
+
+        if rank is None:
+            continue
+
+        # Prefer stocks over ETFs/indices slightly on ties, and CN/HK/US popular priority
+        asset_penalty = 0 if asset_type == "stock" else 1
+        scored.append(
+            (
+                rank,
+                asset_penalty,
+                priority,
+                len(name),
+                {
+                    "symbol": symbol,
+                    "canonical_code": canonical_code,
+                    "display_code": display_code,
+                    "name": name,
+                    "market": market,
+                    "currency": currency,
+                    "asset_type": asset_type,
+                },
+            )
+        )
+
+    scored.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4]["symbol"]))
+    seen_symbols: set[str] = set()
+    results: list[dict] = []
+    for _, _, _, _, payload in scored:
+        key = (payload["symbol"], payload["market"])
+        if key in seen_symbols:
+            continue
+        seen_symbols.add(key)
+        results.append(payload)
+        if len(results) >= capped_limit:
+            break
+    return results
+
+
+def resolve_stock_query_code(query: Optional[str]) -> Optional[str]:
+    """Resolve a CJK stock name query to its canonical symbol, leaving codes untouched."""
+    if query is None:
+        return None
+    text = str(query).strip()
+    if not text:
+        return text
+    if any("\u4e00" <= ch <= "\u9fff" for ch in text):
+        matches = search_stocks(text, limit=1)
+        if matches:
+            return str(matches[0]["symbol"])
+    return text
+
+
 def clear_stock_index_cache() -> None:
     """Clear the in-process stock index lookup cache."""
     global _REMOTE_INDEX_VALIDITY_CACHE
     global _STOCK_CODE_CANDIDATES_CACHE, _STOCK_CODE_LOOKUP_CACHE, _STOCK_INDEX_CACHE
     global _ACTIVE_INDEX_ROWS_CACHE, _CHAT_INDEX_PAYLOAD_CACHE, _CHAT_STOCK_LOOKUP_CACHE
+    global _STOCK_SEARCH_ENTRIES_CACHE
     with _STOCK_INDEX_CACHE_LOCK:
         _STOCK_INDEX_CACHE = None
         _STOCK_CODE_LOOKUP_CACHE = None
@@ -713,6 +945,7 @@ def clear_stock_index_cache() -> None:
         _ACTIVE_INDEX_ROWS_CACHE = None
         _CHAT_INDEX_PAYLOAD_CACHE = None
         _CHAT_STOCK_LOOKUP_CACHE = None
+        _STOCK_SEARCH_ENTRIES_CACHE = None
         _REMOTE_INDEX_VALIDITY_CACHE = None
 
 

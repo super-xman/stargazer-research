@@ -52,14 +52,16 @@ class PortfolioRiskService:
         as_of: Optional[date] = None,
         cost_method: str = "fifo",
         include_realtime: bool = True,
+        snapshot: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         as_of_date = as_of or date.today()
-        snapshot = self.portfolio_service.get_portfolio_snapshot(
-            account_id=account_id,
-            as_of=as_of_date,
-            cost_method=cost_method,
-            include_realtime=include_realtime,
-        )
+        if snapshot is None:
+            snapshot = self.portfolio_service.get_portfolio_snapshot(
+                account_id=account_id,
+                as_of=as_of_date,
+                cost_method=cost_method,
+                include_realtime=include_realtime,
+            )
 
         thresholds = {
             "concentration_alert_pct": float(getattr(self.config, "portfolio_risk_concentration_alert_pct", 35.0)),
@@ -235,10 +237,18 @@ class PortfolioRiskService:
             account_id=account_id,
             lookback_days=lookback_days,
         )
+        snapshot_mode_accounts = self.repo.list_snapshot_mode_account_ids(account_id=account_id)
         if account_id is not None:
+            # Simplified holding_snapshot accounts do not keep a chronological trade ledger;
+            # retroactively replaying trades for past dates would fabricate dropped/stale holdings.
+            if int(account_id) in snapshot_mode_accounts:
+                return
             existing_dates = {row.snapshot_date for row in existing_rows if int(row.account_id) == int(account_id)}
             current_date = start_date
             while current_date <= as_of_date:
+                if current_date < as_of_date and current_date.weekday() >= 5:
+                    current_date += timedelta(days=1)
+                    continue
                 if current_date not in existing_dates:
                     self.portfolio_service.get_portfolio_snapshot(
                         account_id=account_id,
@@ -250,20 +260,27 @@ class PortfolioRiskService:
                 current_date += timedelta(days=1)
             return
 
-        account_ids = [int(account.id) for account in self.repo.list_accounts(include_inactive=False)]
+        account_ids = [
+            int(account.id)
+            for account in self.repo.list_accounts(include_inactive=False)
+            if int(account.id) not in snapshot_mode_accounts
+        ]
         if not account_ids:
             return
         existing_pairs = {(int(row.account_id), row.snapshot_date) for row in existing_rows}
         current_date = start_date
         while current_date <= as_of_date:
-            if not all((aid, current_date) in existing_pairs for aid in account_ids):
-                self.portfolio_service.get_portfolio_snapshot(
-                    account_id=None,
-                    as_of=current_date,
-                    cost_method=cost_method,
-                    include_realtime=include_realtime,
-                )
-                for aid in account_ids:
+            if current_date < as_of_date and current_date.weekday() >= 5:
+                current_date += timedelta(days=1)
+                continue
+            for aid in account_ids:
+                if (aid, current_date) not in existing_pairs:
+                    self.portfolio_service.get_portfolio_snapshot(
+                        account_id=aid,
+                        as_of=current_date,
+                        cost_method=cost_method,
+                        include_realtime=include_realtime,
+                    )
                     existing_pairs.add((aid, current_date))
             current_date += timedelta(days=1)
 
@@ -519,9 +536,13 @@ class PortfolioRiskService:
             }
 
         grouped: Dict[str, float] = {}
+        incomplete_dates: set[str] = set()
         stale_flag = False
         for row in rows:
             key = row.snapshot_date.isoformat()
+            if row.snapshot_date < as_of_date and PortfolioService.snapshot_payload_has_missing_prices(row.payload):
+                incomplete_dates.add(key)
+                continue
             converted, stale, _ = self.portfolio_service.convert_amount(
                 amount=float(row.total_equity or 0.0),
                 from_currency=str(row.base_currency or "CNY"),
@@ -530,6 +551,9 @@ class PortfolioRiskService:
             )
             grouped[key] = grouped.get(key, 0.0) + converted
             stale_flag = stale_flag or stale or bool(row.fx_stale)
+
+        for bad_key in incomplete_dates:
+            grouped.pop(bad_key, None)
 
         series: List[Tuple[str, float]] = sorted(grouped.items(), key=lambda item: item[0])
         peak = 0.0

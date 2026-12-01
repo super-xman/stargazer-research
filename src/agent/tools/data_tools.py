@@ -177,7 +177,12 @@ def _compact_fundamental_context(fundamental_context: dict) -> dict:
     return compact
 
 
-def _compact_portfolio_snapshot(snapshot: dict, include_positions: bool = False, top_n: int = 5) -> dict:
+def _compact_portfolio_snapshot(
+    snapshot: dict,
+    include_positions: bool = False,
+    top_n: int = 5,
+    cash_tracked: bool = True,
+) -> dict:
     """Shrink portfolio snapshot payload for default tool responses."""
     if not isinstance(snapshot, dict):
         return {}
@@ -191,14 +196,18 @@ def _compact_portfolio_snapshot(snapshot: dict, include_positions: bool = False,
             key=lambda item: float((item or {}).get("market_value_base") or 0.0),
             reverse=True,
         )
+        acc_mv = float(account.get("total_market_value") or 0.0)
+        acc_upnl = float(account.get("unrealized_pnl") or 0.0)
+        acc_cost = round(acc_mv - acc_upnl, 2)
         account_payload = {
             "account_id": account.get("account_id"),
             "account_name": account.get("account_name"),
             "market": account.get("market"),
             "base_currency": account.get("base_currency"),
-            "total_equity": account.get("total_equity"),
+            "total_equity": account.get("total_equity") if cash_tracked else account.get("total_market_value"),
             "total_market_value": account.get("total_market_value"),
-            "total_cash": account.get("total_cash"),
+            "total_cost": acc_cost,
+            "total_cash": account.get("total_cash") if cash_tracked else None,
             "realized_pnl": account.get("realized_pnl"),
             "unrealized_pnl": account.get("unrealized_pnl"),
             "fx_stale": account.get("fx_stale"),
@@ -210,19 +219,35 @@ def _compact_portfolio_snapshot(snapshot: dict, include_positions: bool = False,
             account_payload["top_positions"] = positions[:top_n]
         compact_accounts.append(account_payload)
 
-    return {
+    total_mv = float(snapshot.get("total_market_value") or 0.0)
+    total_upnl = float(snapshot.get("unrealized_pnl") or 0.0)
+    total_cost = round(total_mv - total_upnl, 2)
+    unrealized_pnl_pct = round((total_upnl / total_cost) * 100.0, 2) if total_cost > 0 else None
+
+    compact = {
         "as_of": snapshot.get("as_of"),
         "cost_method": snapshot.get("cost_method"),
         "currency": snapshot.get("currency"),
         "account_count": snapshot.get("account_count"),
-        "total_cash": snapshot.get("total_cash"),
+        "cash_tracked": cash_tracked,
+        "total_cash": snapshot.get("total_cash") if cash_tracked else None,
         "total_market_value": snapshot.get("total_market_value"),
-        "total_equity": snapshot.get("total_equity"),
+        "total_cost": total_cost,
+        "total_equity": snapshot.get("total_equity") if cash_tracked else snapshot.get("total_market_value"),
         "realized_pnl": snapshot.get("realized_pnl"),
         "unrealized_pnl": snapshot.get("unrealized_pnl"),
+        "unrealized_pnl_pct": unrealized_pnl_pct,
         "fx_stale": snapshot.get("fx_stale"),
         "accounts": compact_accounts,
     }
+    if not cash_tracked:
+        compact["accounting_note"] = (
+            "Holding-only mode: cash deposits and cash balances are not recorded in this portfolio. "
+            "Do NOT treat unrecorded cash as margin debt, leverage, or negative net worth. "
+            "Evaluate portfolio exposure and PnL strictly using total_market_value, total_cost, "
+            "unrealized_pnl, unrealized_pnl_pct, and individual position weights."
+        )
+    return compact
 
 
 def _compact_portfolio_risk(risk: dict, top_n: int = 10) -> dict:
@@ -594,19 +619,57 @@ def _handle_get_portfolio_snapshot(
             as_of=as_of_date,
             cost_method=method,
         )
+        effective_as_of = as_of_date or date.today()
+        has_cash_ledger = True
+        repo = getattr(portfolio_service, "repo", None)
+        if repo is not None and hasattr(repo, "list_cash_ledger"):
+            account_ids = [
+                int(acc["account_id"])
+                for acc in (snapshot.get("accounts") or [])
+                if isinstance(acc, dict) and acc.get("account_id") is not None
+            ]
+            if account_ids:
+                try:
+                    has_cash_ledger = any(
+                        len(repo.list_cash_ledger(aid, effective_as_of)) > 0
+                        for aid in account_ids
+                    )
+                except Exception:
+                    has_cash_ledger = True
+
         result = {
             "status": "ok",
-            "snapshot": _compact_portfolio_snapshot(snapshot, include_positions=bool(include_positions)),
+            "snapshot": _compact_portfolio_snapshot(
+                snapshot,
+                include_positions=bool(include_positions),
+                cash_tracked=has_cash_ledger,
+            ),
         }
         if include_risk:
             try:
                 risk_service = PortfolioRiskService(portfolio_service=portfolio_service)
-                risk = risk_service.get_risk_report(
-                    account_id=account_id,
-                    as_of=as_of_date,
-                    cost_method=method,
-                )
-                result["risk"] = {"status": "ok", **_compact_portfolio_risk(risk)}
+                try:
+                    risk = risk_service.get_risk_report(
+                        account_id=account_id,
+                        as_of=as_of_date,
+                        cost_method=method,
+                        snapshot=snapshot,
+                    )
+                except TypeError:
+                    risk = risk_service.get_risk_report(
+                        account_id=account_id,
+                        as_of=as_of_date,
+                        cost_method=method,
+                    )
+                compact_risk = _compact_portfolio_risk(risk)
+                if not has_cash_ledger:
+                    compact_risk["drawdown"] = {
+                        "alert": False,
+                        "max_drawdown_pct": None,
+                        "current_drawdown_pct": None,
+                        "note": "Cash ledger not tracked; use unrealized_pnl_pct and stop_loss items instead.",
+                    }
+                result["risk"] = {"status": "ok", **compact_risk}
             except Exception as risk_exc:
                 logger.warning("get_portfolio_snapshot risk block failed: %s", risk_exc)
                 result["risk"] = {"status": "failed", "error": str(risk_exc)}

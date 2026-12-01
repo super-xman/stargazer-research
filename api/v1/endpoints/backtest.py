@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import logging
 from datetime import date
-from typing import Literal, Optional
+from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
@@ -15,6 +15,7 @@ from api.v1.schemas.backtest import (
     BacktestRunResponse,
     BacktestResultItem,
     BacktestResultsResponse,
+    PendingBacktestItem,
     PerformanceMetrics,
 )
 from api.v1.schemas.common import ErrorResponse
@@ -26,6 +27,19 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 BacktestAnalysisPhaseQuery = Literal["premarket", "intraday", "postmarket", "unknown"]
+BacktestEvalStatusQuery = Literal["completed", "insufficient_data", "error"]
+
+
+def _parse_codes_query(raw_codes: Optional[str]) -> Optional[List[str]]:
+    if raw_codes is None:
+        return None
+    from src.data.stock_index_loader import resolve_stock_query_code
+
+    tokens = [part.strip() for part in str(raw_codes).split(",") if part.strip()]
+    if not tokens:
+        return []
+    resolved = [resolve_stock_query_code(token) or token for token in tokens]
+    return [code for code in resolved if code]
 
 
 def _validate_analysis_date_range(
@@ -98,7 +112,11 @@ def run_backtest(
 )
 def get_backtest_results(
     code: Optional[str] = Query(None, description="股票代码筛选"),
+    codes: Optional[str] = Query(None, description="多股票代码逗号分隔筛选（如持仓股）"),
     eval_window_days: Optional[int] = Query(None, ge=1, le=120, description="评估窗口过滤"),
+    eval_status: Optional[BacktestEvalStatusQuery] = Query(None, description="评估状态过滤"),
+    skill: Optional[str] = Query(None, description="分析框架 ID 过滤"),
+    include_pending: bool = Query(False, description="是否附带未满窗口期的验证中队列"),
     analysis_date_from: Optional[date] = Query(None, description="分析日期起始（含）"),
     analysis_date_to: Optional[date] = Query(None, description="分析日期结束（含）"),
     analysis_phase: Optional[BacktestAnalysisPhaseQuery] = Query(None, description="分析阶段过滤：premarket/intraday/postmarket/unknown"),
@@ -107,11 +125,19 @@ def get_backtest_results(
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> BacktestResultsResponse:
     try:
+        from src.data.stock_index_loader import resolve_stock_query_code
+
         _validate_analysis_date_range(analysis_date_from, analysis_date_to)
         service = BacktestService(db_manager)
+        resolved_code = resolve_stock_query_code(code)
+        resolved_codes = _parse_codes_query(codes)
         data = service.get_recent_evaluations(
-            code=code,
+            code=resolved_code,
+            codes=resolved_codes,
             eval_window_days=eval_window_days,
+            eval_status=eval_status,
+            skill=skill,
+            include_pending=include_pending,
             limit=limit,
             page=page,
             analysis_date_from=analysis_date_from,
@@ -119,11 +145,13 @@ def get_backtest_results(
             analysis_phase=analysis_phase,
         )
         items = [BacktestResultItem(**item) for item in data.get("items", [])]
+        pending_items = [PendingBacktestItem(**item) for item in data.get("pending_items", [])]
         return BacktestResultsResponse(
             total=int(data.get("total", 0)),
             page=page,
             limit=limit,
             items=items,
+            pending_items=pending_items,
         )
     except ValueError as exc:
         raise HTTPException(
@@ -152,6 +180,8 @@ def get_backtest_results(
     summary="获取整体回测表现",
 )
 def get_overall_performance(
+    codes: Optional[str] = Query(None, description="多股票代码逗号分隔筛选（如持仓股）"),
+    skill: Optional[str] = Query(None, description="分析框架 ID 过滤"),
     eval_window_days: Optional[int] = Query(None, ge=1, le=120, description="评估窗口过滤"),
     analysis_date_from: Optional[date] = Query(None, description="分析日期起始（含）"),
     analysis_date_to: Optional[date] = Query(None, description="分析日期结束（含）"),
@@ -161,9 +191,12 @@ def get_overall_performance(
     try:
         _validate_analysis_date_range(analysis_date_from, analysis_date_to)
         service = BacktestService(db_manager)
+        resolved_codes = _parse_codes_query(codes)
         summary = service.get_summary(
             scope="overall",
             code=None,
+            codes=resolved_codes,
+            skill=skill,
             eval_window_days=eval_window_days,
             analysis_date_from=analysis_date_from,
             analysis_date_to=analysis_date_to,
@@ -203,6 +236,7 @@ def get_overall_performance(
 )
 def get_stock_performance(
     code: str,
+    skill: Optional[str] = Query(None, description="分析框架 ID 过滤"),
     eval_window_days: Optional[int] = Query(None, ge=1, le=120, description="评估窗口过滤"),
     analysis_date_from: Optional[date] = Query(None, description="分析日期起始（含）"),
     analysis_date_to: Optional[date] = Query(None, description="分析日期结束（含）"),
@@ -215,6 +249,7 @@ def get_stock_performance(
         summary = service.get_summary(
             scope="stock",
             code=code,
+            skill=skill,
             eval_window_days=eval_window_days,
             analysis_date_from=analysis_date_from,
             analysis_date_to=analysis_date_to,

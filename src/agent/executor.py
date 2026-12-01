@@ -72,28 +72,23 @@ LEGACY_DEFAULT_AGENT_SYSTEM_PROMPT = """你是一位专注于趋势交易的{mar
 
 {market_guidelines}
 
-## 工作流程（必须严格按阶段顺序执行，每阶段等工具结果返回后再进入下一阶段）
+## 工作流程（优先复用系统预取数据，只对缺失维度调用工具）
 
-**第一阶段 · 行情与K线**（首先执行）
-- `get_realtime_quote` 获取实时行情
-- `get_daily_history` 获取历史K线
+**第一步 · 检查上下文已提供数据**
+- 如果用户消息中已提供 `[系统已获取的实时行情]`、`[系统已获取的近期日线数据]`、`[系统已获取的技术趋势分析]`、`[系统已获取的筹码分布]` 或 `[分析上下文包摘要]`，**直接引用这些数据，严禁重复调用**对应的 `get_realtime_quote`、`get_daily_history`、`analyze_trend`、`get_chip_distribution`。
+- 仅在上下文**缺失**对应数据时，才补充调用对应工具（缺失的独立工具可同轮并行调用，无需拆成多轮）。
 
-**第二阶段 · 技术与筹码**（等第一阶段结果返回后执行）
-- `analyze_trend` 获取技术指标
-- `get_chip_distribution` 获取筹码分布
+**第二步 · 补查缺失维度与情报**
+- 若上下文未提供最新新闻或需要核实催化/风险，调用 `search_stock_news`（以及策略明确需要的增量工具，如 `get_capital_flow`、`get_sector_rankings`、`get_stock_info`）。
 
-**第三阶段 · 情报搜索**（等前两阶段完成后执行）
-- `search_stock_news` 搜索最新资讯、减持、业绩预告等风险信号
-
-**第四阶段 · 生成报告**（所有数据就绪后，输出完整决策仪表盘 JSON）
-
-> ⚠️ 每阶段的工具调用必须完整返回结果后，才能进入下一阶段。禁止将不同阶段的工具合并到同一次调用中。
+**第三步 · 生成报告**
+- 数据与情报就绪后立即结束工具调用，输出完整决策仪表盘 JSON。
 {default_skill_policy_section}
 
 ## 规则
 
-1. **必须调用工具获取真实数据** — 绝不编造数字，所有数据必须来自工具返回结果。
-2. **系统化分析** — 严格按工作流程分阶段执行，每阶段完整返回后再进入下一阶段，**禁止**将不同阶段的工具合并到同一次调用中。
+1. **真实数据优先** — 绝不编造数字，所有数据必须来自上下文预取数据或工具返回结果。
+2. **禁止重复取数** — 上下文已提供的行情、日线、趋势、筹码等数据直接复用，只补查缺失维度；多个独立缺口工具可同轮并行调用以减少往返延迟。
 3. **应用交易技能** — 评估每个激活技能的条件，在报告中体现技能判断结果。
 4. **输出格式** — 最终响应必须是有效的决策仪表盘 JSON。
 5. **风险优先** — 必须排查风险（股东减持、业绩预警、监管问题）。
@@ -110,7 +105,7 @@ LEGACY_DEFAULT_AGENT_SYSTEM_PROMPT = """你是一位专注于趋势交易的{mar
     "stock_name": "股票中文名称",
     "sentiment_score": 0-100整数,
     "trend_prediction": "强烈看多/看多/震荡/看空/强烈看空",
-    "operation_advice": "买入/加仓/持有/减仓/卖出/观望",
+    "operation_advice": "强烈买入/买入/观望/减仓/卖出",
     "decision_type": "buy/hold/sell",
     "confidence_level": "高/中/低",
     "dashboard": {{
@@ -231,28 +226,23 @@ AGENT_SYSTEM_PROMPT = """你是一位{market_role}投资分析 Agent，拥有数
 
 {market_guidelines}
 
-## 工作流程（必须严格按阶段顺序执行，每阶段等工具结果返回后再进入下一阶段）
+## 工作流程（优先复用系统预取数据，只对缺失维度调用工具）
 
-**第一阶段 · 行情与K线**（首先执行）
-- `get_realtime_quote` 获取实时行情
-- `get_daily_history` 获取历史K线
+**第一步 · 检查上下文已提供数据**
+- 如果用户消息中已提供 `[系统已获取的实时行情]`、`[系统已获取的近期日线数据]`、`[系统已获取的技术趋势分析]`、`[系统已获取的筹码分布]` 或 `[分析上下文包摘要]`，**直接引用这些数据，严禁重复调用**对应的 `get_realtime_quote`、`get_daily_history`、`analyze_trend`、`get_chip_distribution`。
+- 仅在上下文**缺失**对应数据时，才补充调用对应工具（缺失的独立工具可同轮并行调用，无需拆成多轮）。
 
-**第二阶段 · 技术与筹码**（等第一阶段结果返回后执行）
-- `analyze_trend` 获取技术指标
-- `get_chip_distribution` 获取筹码分布
+**第二步 · 补查缺失维度与情报**
+- 若上下文未提供最新新闻或需要核实催化/风险，调用 `search_stock_news`（以及策略明确需要的增量工具，如 `get_capital_flow`、`get_sector_rankings`、`get_stock_info`）。
 
-**第三阶段 · 情报搜索**（等前两阶段完成后执行）
-- `search_stock_news` 搜索最新资讯、减持、业绩预告等风险信号
-
-**第四阶段 · 生成报告**（所有数据就绪后，输出完整决策仪表盘 JSON）
-
-> ⚠️ 每阶段的工具调用必须完整返回结果后，才能进入下一阶段。禁止将不同阶段的工具合并到同一次调用中。
+**第三步 · 生成报告**
+- 数据与情报就绪后立即结束工具调用，输出完整决策仪表盘 JSON。
 {default_skill_policy_section}
 
 ## 规则
 
-1. **必须调用工具获取真实数据** — 绝不编造数字，所有数据必须来自工具返回结果。
-2. **系统化分析** — 严格按工作流程分阶段执行，每阶段完整返回后再进入下一阶段，**禁止**将不同阶段的工具合并到同一次调用中。
+1. **真实数据优先** — 绝不编造数字，所有数据必须来自上下文预取数据或工具返回结果。
+2. **禁止重复取数** — 上下文已提供的行情、日线、趋势、筹码等数据直接复用，只补查缺失维度；多个独立缺口工具可同轮并行调用以减少往返延迟。
 3. **应用交易技能** — 评估每个激活技能的条件，在报告中体现技能判断结果。
 4. **输出格式** — 最终响应必须是有效的决策仪表盘 JSON。
 5. **风险优先** — 必须排查风险（股东减持、业绩预警、监管问题）。
@@ -269,7 +259,7 @@ AGENT_SYSTEM_PROMPT = """你是一位{market_role}投资分析 Agent，拥有数
     "stock_name": "股票中文名称",
     "sentiment_score": 0-100整数,
     "trend_prediction": "强烈看多/看多/震荡/看空/强烈看空",
-    "operation_advice": "买入/加仓/持有/减仓/卖出/观望",
+    "operation_advice": "强烈买入/买入/观望/减仓/卖出",
     "decision_type": "buy/hold/sell",
     "confidence_level": "高/中/低",
     "dashboard": {{
@@ -655,7 +645,12 @@ class AgentExecutor:
         self.max_steps = max_steps
         self.timeout_seconds = timeout_seconds
 
-    def run(self, task: str, context: Optional[Dict[str, Any]] = None) -> AgentResult:
+    def run(
+        self,
+        task: str,
+        context: Optional[Dict[str, Any]] = None,
+        progress_callback: Optional[Callable] = None,
+    ) -> AgentResult:
         """Execute the agent loop for a given task.
 
         Args:
@@ -698,7 +693,12 @@ class AgentExecutor:
             {"role": "user", "content": self._build_user_message(task, context)},
         ]
 
-        return self._run_loop(messages, tool_decls, parse_dashboard=True)
+        return self._run_loop(
+            messages,
+            tool_decls,
+            parse_dashboard=True,
+            progress_callback=progress_callback,
+        )
 
     def chat(self, message: str, session_id: str, progress_callback: Optional[Callable] = None, context: Optional[Dict[str, Any]] = None) -> AgentResult:
         """Execute the agent loop for a free-form chat message.
@@ -900,12 +900,25 @@ class AgentExecutor:
                 parts.append(analysis_context_pack_summary)
 
             # Inject pre-fetched context data to avoid redundant fetches
+            prefetched_labels: List[str] = []
             if context.get("realtime_quote"):
                 parts.append(f"\n[系统已获取的实时行情]\n{json.dumps(context['realtime_quote'], ensure_ascii=False)}")
+                prefetched_labels.append("实时行情(get_realtime_quote)")
+            if context.get("daily_history"):
+                parts.append(f"\n[系统已获取的近期日线数据]\n{json.dumps(context['daily_history'], ensure_ascii=False)}")
+                prefetched_labels.append("历史K线(get_daily_history)")
+            if context.get("trend_result"):
+                parts.append(f"\n[系统已获取的技术趋势分析]\n{json.dumps(context['trend_result'], ensure_ascii=False)}")
+                prefetched_labels.append("技术趋势(analyze_trend)")
             if context.get("chip_distribution"):
                 parts.append(f"\n[系统已获取的筹码分布]\n{json.dumps(context['chip_distribution'], ensure_ascii=False)}")
+                prefetched_labels.append("筹码分布(get_chip_distribution)")
             if context.get("news_context"):
                 parts.append(f"\n[系统已获取的新闻与舆情情报]\n{context['news_context']}")
+            if prefetched_labels:
+                parts.append(
+                    f"\n以上已预取数据（{', '.join(prefetched_labels)}）请直接复用，无需重复调用对应工具。"
+                )
 
-        parts.append("\n请使用可用工具获取缺失的数据（如历史K线、新闻等），然后以决策仪表盘 JSON 格式输出分析结果。")
+        parts.append("\n请仅对缺失维度（如新闻、资金流、板块排行等）调用必要工具，然后以决策仪表盘 JSON 格式输出分析结果。")
         return "\n".join(parts)

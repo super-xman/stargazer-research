@@ -6,6 +6,7 @@ applyTo: "README.md,docs/**,AGENTS.md,CLAUDE.md,.github/**,.agents/**,.claude/sk
 
 - `AGENTS.md` is the canonical AI collaboration source; sync `CLAUDE.md`, `.github/copilot-instructions.md`, `.github/instructions/*.instructions.md`, `.agents/skills/**`, and `scripts/check_ai_assets.py` when governance contracts change, then run `python scripts/check_ai_assets.py`.
 - Keep commands, file paths, workflow names, config keys, and release paths aligned with executable repository state.
+- Because multiple agents collaborate on this repository, every change must update `docs/CHANGELOG.md` and affected docs in the same turn (and reconcile superseded `[Unreleased]` entries) so peer agents always read current contracts.
 - Root `SKILL.md` and `docs/openclaw-skill-integration.md` describe product/external integrations, not repository governance.
 - Avoid widening CI/workflow permissions, secret exposure, or destructive automation without a clearly documented need; preserve opt-in auto-tag (`#patch`, `#minor`, `#major`).
 - If only one language version of a bilingual doc is updated, state why the counterpart was not synchronized.

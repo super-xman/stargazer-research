@@ -20,6 +20,26 @@ from api.v1.schemas.research_artifact import ResearchArtifact
 StockProfileStatus = Literal["fresh", "partial", "unavailable"]
 
 
+class StockSearchItem(BaseModel):
+    """Stock search autocomplete item supporting code, name, alias, and pinyin."""
+
+    symbol: str = Field(..., description="Normalized stock symbol (e.g. 601166, HK01810, AAPL)")
+    canonical_code: str = Field(..., description="Canonical index code (e.g. 601166.SH, 01810.HK)")
+    display_code: str = Field(..., description="Display code")
+    name: str = Field(..., description="Stock or index name")
+    market: str = Field(..., description="Market code: cn/hk/us/jp/kr/tw")
+    currency: str = Field("CNY", description="Default market currency")
+    asset_type: str = Field("stock", description="Asset type: stock/etf/index")
+
+
+class StockSearchResponse(BaseModel):
+    """Stock search response."""
+
+    query: str = Field(..., description="Original search query")
+    total: int = Field(..., description="Number of returned matches")
+    items: List[StockSearchItem] = Field(default_factory=list, description="Matched stocks")
+
+
 class StockQuote(BaseModel):
     """股票实时行情"""
     

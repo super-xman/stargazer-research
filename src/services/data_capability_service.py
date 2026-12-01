@@ -209,7 +209,7 @@ _CN_REALTIME_SOURCES = {
     "tickflow",
 }
 
-_SCREENING_SOURCES = {"tushare", "sina", "efinance", "akshare_em", "em_datacenter"}
+_SCREENING_SOURCES = {"tushare", "tencent", "sina", "efinance", "akshare_em", "em_datacenter"}
 _MARKET_OVERVIEW_PROVIDER_MARKETS = {
     "tickflow": {"cn"},
     "efinance": {"cn"},
@@ -494,7 +494,7 @@ class DataCapabilityService:
             return _split_priority(_resolve_screening_snapshot_source_priority(self.config))
         except Exception as exc:  # noqa: BLE001 - diagnostics must fail open.
             logger.debug("Failed to resolve screening snapshot priority: %s", exc)
-            return _split_priority("sina,efinance,akshare_em,em_datacenter")
+            return _split_priority("tencent,sina,efinance,akshare_em,em_datacenter")
 
     def _us_realtime_priority(self, fetchers: Sequence[Any]) -> List[str]:
         fetcher_map = {str(getattr(fetcher, "name", "")): fetcher for fetcher in fetchers}

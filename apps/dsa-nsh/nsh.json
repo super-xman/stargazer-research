@@ -1,0 +1,11 @@
+{
+  "name": "观星投研",
+  "id": "io.dsa.portfolio",
+  "version": "1.0.0",
+  "build": 1,
+  "entry": "App.tsx",
+  "appearance": "dark",
+  "web": {
+    "base": "/"
+  }
+}

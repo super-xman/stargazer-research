@@ -1996,7 +1996,7 @@ class AnalysisResult:
     # ========== 核心指标 ==========
     sentiment_score: int  # 综合评分 0-100 (>70强烈看多, >60看多, 40-60震荡, <40看空)
     trend_prediction: str  # 趋势预测：强烈看多/看多/震荡/看空/强烈看空
-    operation_advice: str  # 操作建议：买入/加仓/持有/减仓/卖出/观望
+    operation_advice: str  # 操作建议：强烈买入/买入/观望/减仓/卖出
     decision_type: str = "hold"  # 决策类型：buy/hold/sell（用于统计）
     confidence_level: str = "中"  # 置信度：高/中/低
     report_language: str = "zh"  # 报告输出语言：zh/en
@@ -2232,7 +2232,7 @@ class GeminiAnalyzer:
     "stock_name": "股票中文名称",
     "sentiment_score": 0-100整数,
     "trend_prediction": "强烈看多/看多/震荡/看空/强烈看空",
-    "operation_advice": "买入/加仓/持有/减仓/卖出/观望",
+    "operation_advice": "强烈买入/买入/观望/减仓/卖出",
     "decision_type": "buy/hold/sell",
     "action": "buy/add/hold/reduce/sell/watch/avoid/alert",
     "guardrail_reason": "当分数区间与最终 action 不一致时填写降级/升级原因，否则留空",
@@ -2420,7 +2420,7 @@ class GeminiAnalyzer:
     "stock_name": "股票中文名称",
     "sentiment_score": 0-100整数,
     "trend_prediction": "强烈看多/看多/震荡/看空/强烈看空",
-    "operation_advice": "买入/加仓/持有/减仓/卖出/观望",
+    "operation_advice": "强烈买入/买入/观望/减仓/卖出",
     "decision_type": "buy/hold/sell",
     "action": "buy/add/hold/reduce/sell/watch/avoid/alert",
     "guardrail_reason": "当分数区间与最终 action 不一致时填写降级/升级原因，否则留空",
@@ -2600,7 +2600,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
     "stock_name": "Stock name (common English company name if known)",
     "sentiment_score": integer 0-100,
     "trend_prediction": "Strong Bullish/Bullish/Sideways/Bearish/Strong Bearish",
-    "operation_advice": "Buy/Add Position/Hold/Reduce/Sell/Watch",
+    "operation_advice": "Strong Buy/Buy/Watch/Reduce/Sell",
     "decision_type": "buy/hold/sell",
     "action": "buy/add/hold/reduce/sell/watch/avoid/alert",
     "guardrail_reason": "Reason for the downgrade/upgrade when the score band and the final action differ; otherwise leave empty",
@@ -5198,6 +5198,23 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 - ⚠️ 量能异常提示：成交量较昨日放大超过10倍，可能受异常数据或一次性冲量影响，必须降权解读，不能机械视为强确认信号
 """
         
+        strategy_supplemental = context.get("strategy_supplemental_context")
+        if isinstance(strategy_supplemental, str) and strategy_supplemental.strip():
+            if english:
+                prompt += f"""
+---
+
+## 🧭 Strategy Supplemental Market Context
+{strategy_supplemental.strip()}
+"""
+            else:
+                prompt += f"""
+---
+
+## 🧭 策略补充市场数据
+{strategy_supplemental.strip()}
+"""
+
         # 添加新闻搜索结果（重点区域）
         news_window_days: Optional[int] = None
         context_window = context.get("news_window_days")
@@ -5581,7 +5598,7 @@ Output the complete Decision Dashboard in JSON format."""
             if f == "sentiment_score":
                 lines.append("- sentiment_score: 0-100 综合评分")
             elif f == "operation_advice":
-                lines.append("- operation_advice: 买入/加仓/持有/减仓/卖出/观望")
+                lines.append("- operation_advice: 强烈买入/买入/观望/减仓/卖出")
             elif f == "analysis_summary":
                 lines.append("- analysis_summary: 综合分析摘要")
             elif f == "dashboard.core_conclusion.one_sentence":

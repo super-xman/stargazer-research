@@ -11,12 +11,15 @@ A股自选股智能分析系统 - 搜索服务模块
 4. 搜索结果缓存和格式化
 """
 
+import html as html_lib
+import json
 import logging
 import multiprocessing
 import re
 import threading
 import time
 import unicodedata
+import xml.etree.ElementTree as ET
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -2261,6 +2264,334 @@ class SearXNGSearchProvider(BaseSearchProvider):
         )
 
 
+class FreeNewsSearchProvider(BaseSearchProvider):
+    """Zero-key built-in financial news search provider.
+
+    Uses Google News RSS as the fast primary source (supports Chinese/English
+    queries and `when:Nd` freshness filtering) and automatically falls back to
+    Eastmoney financial news search when Google News RSS is unreachable or
+    returns no results.
+    """
+
+    GOOGLE_NEWS_RSS_URL = "https://news.google.com/rss/search"
+    EASTMONEY_SEARCH_URL = "https://search-api-web.eastmoney.com/search/jsonp"
+    GOOGLE_NEWS_TIMEOUT_SECONDS = 6
+    EASTMONEY_TIMEOUT_SECONDS = 8
+    _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+    _HTML_TAG_RE = re.compile(r"<[^>]+>")
+    _QUERY_FILLER_TOKENS = frozenset({
+        "股票", "最新消息", "最新", "新闻", "消息", "a股", "催化",
+        "stock", "latest", "news", "cninfo", "上交所", "深交所",
+    })
+    _BEIJING_TZ = timezone(timedelta(hours=8))
+
+    def __init__(self, *, enabled: bool = False):
+        super().__init__([], "FreeNews")
+        self._enabled = bool(enabled)
+
+    @property
+    def is_available(self) -> bool:
+        return self._enabled
+
+    @classmethod
+    def _has_cjk(cls, text: str) -> bool:
+        return bool(cls._CJK_RE.search(text or ""))
+
+    @classmethod
+    def _clean_text(cls, raw: Optional[str]) -> str:
+        if not raw:
+            return ""
+        cleaned = html_lib.unescape(cls._HTML_TAG_RE.sub(" ", raw))
+        return re.sub(r"\s+", " ", cleaned).strip()
+
+    @classmethod
+    def _format_rfc2822_date(cls, raw_date: Optional[str]) -> Optional[str]:
+        if not raw_date:
+            return None
+        try:
+            dt = parsedate_to_datetime(raw_date.strip())
+            if dt.tzinfo is not None:
+                dt = dt.astimezone(cls._BEIJING_TZ)
+            return dt.strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:
+            return raw_date.strip() or None
+
+    @classmethod
+    def _build_rss_queries(cls, query: str, days: int) -> List[str]:
+        """Build primary + simplified fallback queries for Google News RSS."""
+        raw_tokens = [tok.strip() for tok in (query or "").split() if tok.strip()]
+        if not raw_tokens:
+            return []
+
+        meaningful = [
+            tok for tok in raw_tokens
+            if tok.lower() not in cls._QUERY_FILLER_TOKENS
+        ] or raw_tokens
+
+        when_suffix = f" when:{max(1, min(int(days), 365))}d" if days and int(days) > 0 else ""
+
+        candidates: List[str] = []
+        if len(meaningful) <= 2:
+            candidates.append(f"{' '.join(meaningful)}{when_suffix}")
+        else:
+            # First token is usually stock name / topic; keep optional stock code if second token is code-like
+            subject_count = 2 if re.fullmatch(r"[A-Za-z0-9.\-]{2,12}", meaningful[1]) and len(meaningful) > 2 else 1
+            subject = " ".join(meaningful[:subject_count])
+            facets = meaningful[subject_count:subject_count + 5]
+            if facets:
+                or_group = " OR ".join(facets)
+                candidates.append(f"{subject} ({or_group}){when_suffix}")
+            candidates.append(f"{subject}{when_suffix}")
+
+        # Always keep single primary subject as final broad fallback
+        primary_subject = f"{meaningful[0]}{when_suffix}"
+        if primary_subject not in candidates:
+            candidates.append(primary_subject)
+
+        return candidates
+
+    @classmethod
+    def _build_eastmoney_keyword(cls, query: str) -> str:
+        raw_tokens = [tok.strip().strip('"').strip("'") for tok in (query or "").split() if tok.strip()]
+        meaningful = [
+            tok for tok in raw_tokens
+            if tok.lower() not in cls._QUERY_FILLER_TOKENS
+        ] or raw_tokens
+        if not meaningful:
+            return (query or "").strip().strip('"').strip("'")
+        # Eastmoney search performs best on the core entity name
+        return meaningful[0]
+
+    def _search_google_news_rss(
+        self,
+        query: str,
+        max_results: int,
+        days: int,
+    ) -> Tuple[List[SearchResult], Optional[str]]:
+        is_zh = self._has_cjk(query)
+        rss_queries = self._build_rss_queries(query, days)
+        if not rss_queries:
+            return [], "Empty query"
+
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/125.0.0.0 Safari/537.36"
+            ),
+            "Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+        }
+
+        last_error: Optional[str] = None
+        for rss_q in rss_queries:
+            params = {
+                "q": rss_q,
+                "hl": "zh-CN" if is_zh else "en-US",
+                "gl": "CN" if is_zh else "US",
+                "ceid": "CN:zh-Hans" if is_zh else "US:en",
+            }
+            try:
+                resp = requests.get(
+                    self.GOOGLE_NEWS_RSS_URL,
+                    params=params,
+                    headers=headers,
+                    timeout=self.GOOGLE_NEWS_TIMEOUT_SECONDS,
+                )
+                if resp.status_code != 200:
+                    last_error = f"Google News RSS HTTP {resp.status_code}"
+                    break
+                root = ET.fromstring(resp.text)
+            except Exception as exc:
+                last_error = f"Google News RSS error: {exc}"
+                break
+
+            items = root.findall(".//item")
+            if not items:
+                continue
+
+            parsed: List[Tuple[str, SearchResult]] = []
+            seen_titles: set[str] = set()
+            for item in items:
+                raw_title = self._clean_text(item.findtext("title"))
+                source = self._clean_text(item.findtext("source")) or "Google News"
+                title = raw_title
+                suffix = f" - {source}"
+                if title.endswith(suffix) and len(title) > len(suffix):
+                    title = title[: -len(suffix)].strip()
+                if not title or title in seen_titles:
+                    continue
+                seen_titles.add(title)
+
+                link = (item.findtext("link") or "").strip()
+                pub_date = self._format_rfc2822_date(item.findtext("pubDate"))
+                desc = self._clean_text(item.findtext("description"))
+                if not desc or desc == raw_title or desc == f"{title} {source}":
+                    snippet = f"{title}（来源：{source}）" if is_zh else f"{title} (Source: {source})"
+                else:
+                    snippet = desc[:500]
+
+                parsed.append((
+                    pub_date or "",
+                    SearchResult(
+                        title=title,
+                        snippet=snippet,
+                        url=link,
+                        source=source,
+                        published_date=pub_date,
+                    ),
+                ))
+
+            if parsed:
+                parsed.sort(key=lambda row: row[0], reverse=True)
+                return [item for _, item in parsed[:max_results]], None
+
+        return [], last_error
+
+    def _search_eastmoney(
+        self,
+        query: str,
+        max_results: int,
+    ) -> Tuple[List[SearchResult], Optional[str]]:
+        keyword = self._build_eastmoney_keyword(query)
+        if not keyword:
+            return [], "Empty keyword"
+
+        param = {
+            "uid": "",
+            "keyword": keyword,
+            "type": ["cmsArticleWebOld"],
+            "client": "web",
+            "clientType": "web",
+            "clientVersion": "curr",
+            "param": {
+                "cmsArticleWebOld": {
+                    "searchScope": "default",
+                    "sort": "default",
+                    "pageIndex": 1,
+                    "pageSize": max(max_results, 8),
+                    "preTag": "",
+                    "postTag": "",
+                }
+            },
+        }
+        try:
+            resp = requests.get(
+                self.EASTMONEY_SEARCH_URL,
+                params={"cb": "cb", "param": json.dumps(param, ensure_ascii=False)},
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/125.0.0.0 Safari/537.36"
+                    ),
+                    "Referer": "https://so.eastmoney.com/",
+                },
+                timeout=self.EASTMONEY_TIMEOUT_SECONDS,
+            )
+            if resp.status_code != 200:
+                return [], f"Eastmoney HTTP {resp.status_code}"
+            body = resp.text.strip()
+            if body.startswith("cb(") and body.endswith(")"):
+                body = body[3:-1]
+            data = json.loads(body)
+        except Exception as exc:
+            return [], f"Eastmoney search error: {exc}"
+
+        articles = (data.get("result") or {}).get("cmsArticleWebOld") or []
+        results: List[SearchResult] = []
+        for art in articles[:max_results]:
+            if not isinstance(art, dict):
+                continue
+            title = self._clean_text(art.get("title"))
+            if not title:
+                continue
+            snippet = self._clean_text(art.get("content"))[:500] or title
+            source = self._clean_text(art.get("mediaName")) or "东方财富"
+            url = str(art.get("url") or "").strip()
+            pub_date = str(art.get("date") or "").strip() or None
+            results.append(
+                SearchResult(
+                    title=title,
+                    snippet=snippet,
+                    url=url,
+                    source=source,
+                    published_date=pub_date,
+                )
+            )
+        return results, None
+
+    def _do_search(self, query: str, api_key: str, max_results: int, days: int = 7) -> SearchResponse:
+        raise NotImplementedError("FreeNewsSearchProvider overrides search() directly")
+
+    def search(self, query: str, max_results: int = 5, days: int = 7) -> SearchResponse:
+        if not self.is_available:
+            return SearchResponse(
+                query=query,
+                results=[],
+                provider=self.name,
+                success=False,
+                error_message="Free news search is disabled",
+            )
+
+        start_time = time.time()
+        errors: List[str] = []
+
+        # 1. Fast primary: Google News RSS
+        rss_results, rss_err = self._search_google_news_rss(query, max_results=max_results, days=days)
+        if rss_results:
+            response = SearchResponse(
+                query=query,
+                results=rss_results,
+                provider=f"{self.name}(GoogleNews)",
+                success=True,
+                search_time=time.time() - start_time,
+            )
+            response.mark_retrieved()
+            logger.info(
+                "[%s] Search '%s' succeeded via Google News RSS, %s results in %.2fs",
+                self.name,
+                query,
+                len(rss_results),
+                response.search_time,
+            )
+            return response
+        if rss_err:
+            errors.append(rss_err)
+            logger.warning("[%s] Google News RSS failed for '%s': %s; falling back to Eastmoney", self.name, query, rss_err)
+
+        # 2. Automatic fallback: Eastmoney financial news search
+        em_results, em_err = self._search_eastmoney(query, max_results=max_results)
+        if em_results:
+            response = SearchResponse(
+                query=query,
+                results=em_results,
+                provider=f"{self.name}(Eastmoney)",
+                success=True,
+                search_time=time.time() - start_time,
+            )
+            response.mark_retrieved()
+            logger.info(
+                "[%s] Search '%s' succeeded via Eastmoney, %s results in %.2fs",
+                self.name,
+                query,
+                len(em_results),
+                response.search_time,
+            )
+            return response
+        if em_err:
+            errors.append(em_err)
+            logger.warning("[%s] Eastmoney search failed for '%s': %s", self.name, query, em_err)
+
+        return SearchResponse(
+            query=query,
+            results=[],
+            provider=self.name,
+            success=False,
+            error_message="; ".join(errors) if errors else "No free news results found",
+            search_time=time.time() - start_time,
+        )
+
+
 class SearchService:
     """
     搜索服务
@@ -2436,6 +2767,7 @@ class SearchService:
         searxng_base_urls: Optional[List[str]] = None,
         searxng_public_instances_enabled: bool = False,
         searxng_timeout_seconds: Optional[int] = None,
+        free_news_search_enabled: bool = False,
         news_max_age_days: int = 3,
         news_strategy_profile: str = "short",
     ):
@@ -2451,6 +2783,7 @@ class SearchService:
             minimax_keys: MiniMax API Key 列表
             searxng_base_urls: SearXNG 实例地址列表（自建无配额兜底）
             searxng_public_instances_enabled: 未配置自建实例时，是否自动使用公共 SearXNG 实例
+            free_news_search_enabled: 是否启用内置零 Key 免费财经新闻搜索（Google News RSS + 东方财富兜底）
             news_max_age_days: 新闻最大时效（天）
             news_strategy_profile: 新闻窗口策略档位（ultra_short/short/medium/long）
         """
@@ -2464,6 +2797,7 @@ class SearchService:
             "searxng_base_urls": list(searxng_base_urls or []),
             "searxng_public_instances_enabled": bool(searxng_public_instances_enabled),
             "searxng_timeout_seconds": searxng_timeout_seconds,
+            "free_news_search_enabled": bool(free_news_search_enabled),
             "news_max_age_days": int(news_max_age_days),
             "news_strategy_profile": news_strategy_profile,
         }
@@ -2528,6 +2862,11 @@ class SearchService:
                 logger.info("Configured SearXNG search with %s self-hosted instance(s)", len(searxng_base_urls))
             else:
                 logger.info("Enabled SearXNG public instance auto-discovery mode")
+
+        # 8. 内置零 Key 免费财经新闻搜索（Google News RSS + 东方财富兜底）
+        if free_news_search_enabled:
+            self._providers.append(FreeNewsSearchProvider(enabled=True))
+            logger.info("Enabled built-in zero-key free news search (Google News RSS + Eastmoney fallback)")
 
         if not self._providers:
             logger.warning("No search capability configured; news search will be unavailable")
@@ -5185,6 +5524,7 @@ def get_search_service() -> SearchService:
                     searxng_base_urls=config.searxng_base_urls,
                     searxng_public_instances_enabled=config.searxng_public_instances_enabled,
                     searxng_timeout_seconds=getattr(config, "searxng_timeout_seconds", None),
+                    free_news_search_enabled=getattr(config, "free_news_search_enabled", False),
                     news_max_age_days=config.news_max_age_days,
                     news_strategy_profile=getattr(config, "news_strategy_profile", "short"),
                 )

@@ -1646,14 +1646,22 @@ class TestPipelineRouting(unittest.TestCase):
             # Instead, verify analyzer.analyze was called (legacy path)
             pipeline.analyzer.analyze.assert_called_once()
 
-    def test_request_skills_auto_enable_agent_mode(self):
-        """Request-specific skills should route the stock analysis through Agent mode."""
+    def test_request_skills_respect_agent_mode_false_and_inject_strategy_context(self):
+        """With agent_mode=False, request skills should run single-shot analyzer with supplemental context."""
         with patch('src.core.pipeline.get_config') as mock_config, \
-             patch('src.core.pipeline.get_db'), \
-             patch('src.core.pipeline.DataFetcherManager'), \
-             patch('src.core.pipeline.GeminiAnalyzer'), \
+             patch('src.core.pipeline.get_db') as mock_get_db, \
+             patch('src.core.pipeline.DataFetcherManager') as mock_fetcher_cls, \
+             patch('src.core.pipeline.GeminiAnalyzer') as mock_analyzer_cls, \
              patch('src.core.pipeline.NotificationService'), \
              patch('src.core.pipeline.SearchService'):
+
+            mock_get_db.return_value.get_analysis_context.return_value = {
+                "code": "600519",
+                "stock_name": "贵州茅台",
+                "date": "2026-12-01",
+                "today": {"close": 1500.0},
+                "yesterday": {"close": 1490.0},
+            }
 
             mock_cfg = MagicMock()
             mock_cfg.max_workers = 2
@@ -1671,20 +1679,113 @@ class TestPipelineRouting(unittest.TestCase):
             mock_cfg.enable_chip_distribution = True
             mock_cfg.realtime_source_priority = []
             mock_cfg.save_context_snapshot = False
+            mock_cfg.report_language = "zh"
             mock_config.return_value = mock_cfg
+
+            mock_fetcher = mock_fetcher_cls.return_value
+            mock_fetcher.get_stock_name.return_value = "贵州茅台"
+            mock_fetcher.get_realtime_quote.return_value = None
+            mock_fetcher.get_chip_distribution.return_value = None
+            mock_fetcher.get_fundamental_context.return_value = {"status": "not_supported", "market": "cn"}
+            mock_fetcher.get_belong_boards.return_value = []
+            mock_fetcher.get_sector_rankings.return_value = (
+                [{"name": "白酒", "change_pct": 3.25}],
+                [{"name": "煤炭", "change_pct": -1.40}],
+            )
 
             from src.core.pipeline import StockAnalysisPipeline
             from src.enums import ReportType
             pipeline = StockAnalysisPipeline(
                 config=mock_cfg,
-                analysis_skills=["growth_quality"],
+                analysis_skills=["hot_theme"],
+                daily_market_context_enabled=False,
             )
             pipeline._analyze_with_agent = MagicMock(return_value=None)
+            pipeline.analyzer.analyze.return_value = None
 
             pipeline.analyze_stock("600519", ReportType.SIMPLE, "q1")
 
-            pipeline._analyze_with_agent.assert_called_once()
-            self.assertEqual(pipeline.analysis_skills, ["growth_quality"])
+            pipeline._analyze_with_agent.assert_not_called()
+            pipeline.analyzer.analyze.assert_called_once()
+            mock_analyzer_cls.assert_called_once_with(config=mock_cfg, skills=["hot_theme"])
+            enhanced_ctx = pipeline.analyzer.analyze.call_args[0][0]
+            supplemental = enhanced_ctx.get("strategy_supplemental_context", "")
+            self.assertIn("白酒", supplemental)
+            self.assertIn("煤炭", supplemental)
+            self.assertEqual(pipeline.analysis_skills, ["hot_theme"])
+
+    def test_shared_data_cache_coalesces_fetches_and_memoizes_chip_failures(self):
+        """P1-1: Shared single-flight cache shares positive quotes and memoizes chip None failures."""
+        from src.core.pipeline import StockAnalysisPipeline
+
+        StockAnalysisPipeline.clear_shared_data_cache()
+        try:
+            pipeline = object.__new__(StockAnalysisPipeline)
+            pipeline._can_use_shared_data_cache = lambda: True
+
+            quote_calls = 0
+
+            def _fetch_quote():
+                nonlocal quote_calls
+                quote_calls += 1
+                return {"price": 19.75}
+
+            first = pipeline._get_or_fetch_shared_data(
+                "realtime_quote", "601166", _fetch_quote, ttl_seconds=60.0
+            )
+            second = pipeline._get_or_fetch_shared_data(
+                "realtime_quote", "601166", _fetch_quote, ttl_seconds=60.0
+            )
+            self.assertEqual(first, {"price": 19.75})
+            self.assertEqual(second, {"price": 19.75})
+            self.assertEqual(quote_calls, 1)
+
+            chip_calls = 0
+
+            def _fetch_chip_fail():
+                nonlocal chip_calls
+                chip_calls += 1
+                return None
+
+            c1 = pipeline._get_or_fetch_shared_data(
+                "chip_distribution",
+                "601166",
+                _fetch_chip_fail,
+                ttl_seconds=60.0,
+                negative_ttl_seconds=45.0,
+            )
+            c2 = pipeline._get_or_fetch_shared_data(
+                "chip_distribution",
+                "601166",
+                _fetch_chip_fail,
+                ttl_seconds=60.0,
+                negative_ttl_seconds=45.0,
+            )
+            self.assertIsNone(c1)
+            self.assertIsNone(c2)
+            self.assertEqual(chip_calls, 1)
+        finally:
+            StockAnalysisPipeline.clear_shared_data_cache()
+
+    def test_agent_user_message_injects_prefetched_daily_and_trend_with_no_refetch_hint(self):
+        """P1-2: Agent user prompt includes pre-fetched daily history and trend so Agent skips redundant calls."""
+        from src.agent.executor import AgentExecutor
+
+        executor = object.__new__(AgentExecutor)
+        msg = executor._build_user_message(
+            "请分析 601166",
+            {
+                "stock_code": "601166",
+                "stock_name": "兴业银行",
+                "realtime_quote": {"price": 19.75, "change_pct": 0.87},
+                "daily_history": {"date": "2026-12-01", "today": {"close": 19.75}},
+                "trend_result": {"trend_status": "震荡", "signal_score": 53},
+            },
+        )
+        self.assertIn("[系统已获取的实时行情]", msg)
+        self.assertIn("[系统已获取的近期日线数据]", msg)
+        self.assertIn("[系统已获取的技术趋势分析]", msg)
+        self.assertIn("无需重复调用对应工具", msg)
 
 
 class TestAnalyzeWithAgentStockName(unittest.TestCase):

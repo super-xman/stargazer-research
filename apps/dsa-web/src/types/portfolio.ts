@@ -4,6 +4,8 @@ export type PortfolioCostMethod = 'fifo' | 'avg';
 export type PortfolioSide = 'buy' | 'sell';
 export type PortfolioCashDirection = 'in' | 'out';
 export type PortfolioCorporateActionType = 'cash_dividend' | 'split_adjustment';
+export type PortfolioMarket = 'cn' | 'hk' | 'us' | 'jp' | 'kr' | 'tw';
+export type PortfolioConfidence = 'high' | 'medium' | 'low';
 
 export interface PortfolioAccountItem {
   id: number;
@@ -338,4 +340,52 @@ export interface PortfolioFxRefreshResponse {
   updatedCount: number;
   staleCount: number;
   errorCount: number;
+}
+
+export interface PortfolioPositionUpsertRequest {
+  symbol: string;
+  quantity: number;
+  avgCost: number;
+  currency?: string;
+  market?: PortfolioMarket;
+  accountId?: number;
+}
+
+export interface PortfolioPositionUpsertResponse {
+  accountId: number;
+  symbol: string;
+  market: string;
+  currency: string;
+  quantity: number;
+  avgCost: number;
+  overwritten: boolean;
+}
+
+export interface PortfolioPositionBatchUpsertRequest {
+  items: PortfolioPositionUpsertRequest[];
+  accountId?: number;
+}
+
+export interface PortfolioPositionBatchUpsertResponse {
+  accountId: number;
+  savedCount: number;
+  overwrittenCount: number;
+  items: PortfolioPositionUpsertResponse[];
+}
+
+export interface PortfolioScreenshotHoldingItem {
+  symbol: string;
+  name?: string | null;
+  market: string;
+  quantity?: number | null;
+  avgCost?: number | null;
+  currency: string;
+  confidence: PortfolioConfidence;
+  warning?: string | null;
+}
+
+export interface PortfolioScreenshotParseResponse {
+  items: PortfolioScreenshotHoldingItem[];
+  warnings: string[];
+  rawText?: string | null;
 }

@@ -174,11 +174,11 @@ TUSHARE_TOKEN=your_tushare_token
 # TICKFLOW_API_KEY=your_tickflow_key
 
 REALTIME_SOURCE_PRIORITY=tickplus,tushare,tencent,akshare_sina,efinance,akshare_em
-SNAPSHOT_SOURCE_PRIORITY=tushare,sina,efinance,akshare_em,em_datacenter
+SNAPSHOT_SOURCE_PRIORITY=tushare,tencent,sina,efinance,akshare_em,em_datacenter
 
 # 选股运行期默认值；显式配置时会保留你的值
 DAILY_FETCH_RETRIES=3
-DAILY_FETCH_MAX_WORKERS=1
+DAILY_FETCH_MAX_WORKERS=8
 ```
 
 注意：TickFlow 能力按套餐权限分层；权限不足或请求失败时会 fail-open 回退到现有免费源，不建议把它当成所有市场行情的唯一来源。

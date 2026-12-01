@@ -142,6 +142,8 @@ def load_history_df(
     stock_code: str,
     days: int = 60,
     target_date: Optional[date] = None,
+    *,
+    allow_network_fallback: bool = True,
 ) -> Tuple[Optional[pd.DataFrame], str]:
     """Load K-line history, DB first with DataFetcherManager fallback.
 
@@ -186,6 +188,9 @@ def load_history_df(
         logger.debug("load_history_df(%s): DB read failed: %s", stock_code, e)
 
     # --- 2. Network fallback via singleton DataFetcherManager -------------
+    if not allow_network_fallback:
+        return None, "none"
+
     fallback_kwargs = {}
     if identity is not None:
         fallback_kwargs["analysis_target"] = analysis_target

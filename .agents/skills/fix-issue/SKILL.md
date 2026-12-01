@@ -16,15 +16,14 @@ description: 基于 Issue 分析结论实施最小化修复，按 AGENTS.md 验�
 
 - 优先复用现有模块、配置入口、脚本和测试，不新增平行实现。
 - 保持默认行为向后兼容，避免破坏 fallback / fail-open。
-- 检查同语义涉及的所有入口（CLI / API / Bot / Web / Desktop / Docs / Tests），不打局部补丁。
-- 若涉及用户可见能力、配置项、CLI/API、通知或报告变化，按 `AGENTS.md` §1 同步 `.env.example`、相关 `docs/*.md` 与 `docs/CHANGELOG.md`（`[Unreleased]` 扁平格式）。
+- 检查同语义涉及的所有入口（CLI / API / Bot / Web / Android / Docs / Tests），不打局部补丁。
+- 按 `AGENTS.md` §1 多 Agent 协作文档同步规则，在同一轮交付中同步更新 `docs/CHANGELOG.md`（`[Unreleased]` 扁平格式，若覆盖前序条目须一并修正）、受影响的 `docs/*.md` / 子模块 `README.md` 及 `.env.example`（如涉及配置变化）。
 
 ## Step 3: 按改动面验证
 
 按 `AGENTS.md` §5 验证矩阵执行对应检查：
 - 后端：优先 `./scripts/ci_gate.sh`（Windows 可在 Git Bash/WSL 运行），最低要求 `python -m py_compile` + 最近确定性 pytest。
-- Web：`cd apps/dsa-web && npm ci && npm run lint && npm run build`。
-- Desktop：先构建 Web，再构建 `apps/dsa-desktop`。
+- Web / 跨端客户端：`./apps/dsa-nsh/scripts/build_web.sh`；旧版 Web：`cd apps/dsa-web && npm ci && npm run lint && npm run build`。
 - 治理资产：`python scripts/check_ai_assets.py`。
 
 无法执行的检查必须明确说明原因与缺口。
@@ -34,7 +33,7 @@ description: 基于 Issue 分析结论实施最小化修复，按 AGENTS.md 验�
 按 `AGENTS.md` §8 输出交付说明（默认直接输出在对话中；若存在 `.reviews/issues/issue-<number>.md` 可按需追加）：
 - 改了什么（含修改的既有文件 `path:line`）
 - 行为变化（改前 vs 改后）
-- 影响面（配置/环境变量、API/CLI、UI/Web/Desktop、报告/通知、不可逆变更）
+- 影响面（配置/环境变量、API/CLI、UI/Web/Android、报告/通知、不可逆变更）
 - 验证情况与未验证项
 
 ## 需用户确认的动作

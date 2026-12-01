@@ -267,8 +267,15 @@ def _deployment_allows_empty_api_key(deployment: Dict[str, Any]) -> bool:
     return channel_allows_empty_api_key(protocol, params.get("api_base"))
 
 
-def _call_litellm_vision(image_b64: str, mime_type: str, api_key: Optional[str] = None) -> str:
-    """Extract stock codes from an image using litellm (all providers via OpenAI vision format)."""
+def _call_litellm_vision(
+    image_b64: str,
+    mime_type: str,
+    api_key: Optional[str] = None,
+    *,
+    prompt: str = EXTRACT_PROMPT,
+    max_tokens: int = 1024,
+) -> str:
+    """Call Vision LLM via litellm (all providers via OpenAI vision format)."""
     global litellm
     cfg = get_config()
     model = _resolve_vision_model()
@@ -311,12 +318,12 @@ def _call_litellm_vision(image_b64: str, mime_type: str, api_key: Optional[str] 
             {
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": EXTRACT_PROMPT},
+                    {"type": "text", "text": prompt},
                     {"type": "image_url", "image_url": {"url": data_url}},
                 ],
             }
         ],
-        "max_tokens": 1024,
+        "max_tokens": max_tokens,
         "timeout": VISION_API_TIMEOUT,
     }
     effective_api_key = str(deployment_params.get("api_key") or key or "").strip()
@@ -326,6 +333,8 @@ def _call_litellm_vision(image_b64: str, mime_type: str, api_key: Optional[str] 
         call_kwargs["api_base"] = deployment_params["api_base"]
     if deployment_params.get("extra_headers"):
         call_kwargs["extra_headers"] = dict(deployment_params["extra_headers"])
+    if deployment_params.get("extra_body"):
+        call_kwargs["extra_body"] = dict(deployment_params["extra_body"])
     # Add api_base and custom headers for OpenAI-compatible providers
     if not deployment_params and not model.startswith("gemini/") and not model.startswith("anthropic/") and not model.startswith("vertex_ai/"):
         if cfg.openai_base_url:

@@ -72,21 +72,6 @@ const localizeDoc = (path: string) => `${isEn ? '/en' : ''}${path}`;
 const quickstartChannels = isEn
   ? [
       {
-        id: 'desktop',
-        label: 'Desktop App (0-Code)',
-        desc: 'Electron installer for Windows / macOS with full WebUI built in.',
-        docHref: localizeDoc('/docs/getting-started/beginner-client/'),
-        codeTitle: 'Desktop App · Windows / macOS',
-        code: `# 1. Download installer from GitHub Releases (no Python setup needed)
-https://github.com/ZhuLinsen/daily_stock_analysis/releases
-
-# 2. Open Settings inside the app and fill:
-STOCK_LIST=AAPL,NVDA,hk00700,600519
-GEMINI_API_KEY=...   # or OPENAI_API_KEY / ANTHROPIC_API_KEY
-
-# 3. Click "Analyze Now" to generate your first Decision Dashboard`,
-      },
-      {
         id: 'actions',
         label: 'GitHub Actions',
         desc: 'Zero infrastructure cost, scheduled daily delivery on trading days.',
@@ -131,21 +116,6 @@ python main.py --stocks AAPL,NVDA --serve  # analyze + start WebUI`,
       },
     ]
   : [
-      {
-        id: 'desktop',
-        label: '桌面客户端 (0 代码)',
-        desc: 'Windows / macOS 安装包开箱即用，内置完整工作台与配置向导。',
-        docHref: localizeDoc('/docs/getting-started/beginner-client/'),
-        codeTitle: 'Electron 桌面端 · Windows / macOS 一键安装',
-        code: `# 1. 前往 GitHub Releases 下载安装包（无需配置 Python 环境）
-https://github.com/ZhuLinsen/daily_stock_analysis/releases
-
-# 2. 打开客户端 →「设置」页填入：
-STOCK_LIST=600519,hk00700,AAPL,7203.T
-GEMINI_API_KEY=...   # 或 DeepSeek / OpenAI 兼容 / Claude Key
-
-# 3. 回到首页点击「立即分析」，30 秒内生成首份决策仪表盘`,
-      },
       {
         id: 'actions',
         label: 'GitHub Actions',
@@ -195,7 +165,7 @@ python main.py --serve                      # 启动 Web 工作台（8000 端口
 
 const docCards = isEn
   ? [
-      { tag: 'START', title: 'Quick Start & Runtimes', desc: 'Compare Desktop App, GitHub Actions, Docker, and CLI in one view.', href: localizeDoc('/docs/getting-started/quick-start/') },
+      { tag: 'START', title: 'Quick Start & Runtimes', desc: 'Compare GitHub Actions, Docker, and Local CLI in one view.', href: localizeDoc('/docs/getting-started/quick-start/') },
       { tag: 'MARKETS', title: '6-Market Support Matrix', desc: 'Coverage and fallback rules for A-shares, HK, US, JP, KR, TW, and ETFs.', href: localizeDoc('/docs/features/market-support/') },
       { tag: 'LLM', title: 'LLM Router & Models', desc: 'Configure Gemini, Claude, DeepSeek, OpenAI-compatible gateways, and Ollama.', href: localizeDoc('/docs/configuration/llm-guide/') },
       { tag: 'DATA', title: 'Data Sources & TickPlus', desc: 'Priority chains, circuit breakers, TickPlus, Tushare, and Longbridge setup.', href: localizeDoc('/docs/configuration/data-sources/') },
@@ -203,7 +173,7 @@ const docCards = isEn
       { tag: 'OPENAPI', title: `OpenAPI Explorer (${siteMeta.apiEndpointCount})`, desc: 'Searchable viewer for the curated static OpenAPI 3.1 snapshot (docs/architecture/api_spec.json).', href: localizeDoc('/docs/reference/api/') },
     ]
   : [
-      { tag: 'START', title: '选择运行方式（快速开始）', desc: '桌面端、GitHub Actions、Docker 与本地 CLI 四路径对比与 5 分钟上手。', href: '/docs/getting-started/quick-start/' },
+      { tag: 'START', title: '选择运行方式（快速开始）', desc: 'GitHub Actions、Docker 与本地 CLI 三路径对比与 5 分钟上手。', href: '/docs/getting-started/quick-start/' },
       { tag: 'MARKETS', title: '6 大市场支持边界', desc: '明确 A 股、港股、美股、日股、韩股、台股及 ETF 的字段可用性与降级规则。', href: '/docs/features/market-support/' },
       { tag: 'LLM', title: 'LLM 大模型路由配置', desc: '接入 Gemini、Claude、DeepSeek、OpenAI 兼容网关、Ollama 本地模型与 LiteLLM。', href: '/docs/configuration/llm-guide/' },
       { tag: 'DATA', title: '数据源稳定性与 TickPlus', desc: '多源 Fallback 优先级、短期熔断恢复与 TickPlus / Tushare / Longbridge 指南。', href: '/docs/configuration/data-sources/' },
@@ -405,14 +375,14 @@ const initialSample = stageSamples[0];
 
         <p class="text-sm sm:text-lg leading-relaxed max-w-2xl mx-auto" style="color: var(--ob-muted);">
           {isEn
-            ? 'Synthesize multi-source quotes, live financial news, technicals, and 15 built-in Agent strategies. Deploy in 5 minutes via Desktop App, GitHub Actions, or Docker.'
-            : '聚合多源行情、实时金融新闻、筹码技术面与 15 种 Agent 交易策略。无需昂贵服务器，5 分钟通过桌面客户端、GitHub Actions 或 Docker 跑通每日推送闭环。'}
+            ? 'Synthesize multi-source quotes, live financial news, technicals, and 15 built-in Agent strategies. Deploy in 5 minutes via GitHub Actions, Docker, or Local Python.'
+            : '聚合多源行情、实时金融新闻、筹码技术面与 15 种 Agent 交易策略。无需昂贵服务器，5 分钟通过 GitHub Actions、Docker 或本地 Python 跑通每日推送闭环。'}
         </p>
 
         <!-- Primary / Secondary CTAs -->
         <div class="flex flex-wrap items-center justify-center gap-3 pt-1">
           <a href="#quickstart" class="ob-primary-btn px-5 py-2.5 text-sm font-semibold no-underline inline-flex items-center gap-2">
-            <span>{isEn ? 'Deploy in 5 Minutes / Desktop App' : '下载桌面端 / 5 分钟部署'}</span>
+            <span>{isEn ? 'Deploy in 5 Minutes' : '5 分钟快速部署'}</span>
             <span aria-hidden="true">→</span>
           </a>
           <a

@@ -110,33 +110,21 @@ class ExecuteToolsFrozenContextTestCase(unittest.TestCase):
         self.assertTrue(all(d == frozen_date for d in observed))
 
 
-class DesktopBackendPackagingAssetsTestCase(unittest.TestCase):
-    """Guard desktop PyInstaller packaging inputs for built-in Agent skills."""
+class BuiltinStrategyAssetsTestCase(unittest.TestCase):
+    """Guard built-in Agent strategy YAML inventory."""
 
     repo_root = Path(__file__).resolve().parent.parent
 
-    def test_builtin_strategy_yaml_inventory_matches_expected_desktop_bundle(self):
+    def test_builtin_strategy_yaml_inventory_matches_expected_bundle(self):
         strategies_dir = self.repo_root / "strategies"
         strategy_names = sorted(path.stem for path in strategies_dir.glob("*.yaml"))
 
-        self.assertEqual(len(strategy_names), 15)
+        self.assertEqual(len(strategy_names), 16)
         self.assertIn("bottom_volume", strategy_names)
         self.assertIn("chan_theory", strategy_names)
         self.assertIn("ma_golden_cross", strategy_names)
         self.assertIn("wave_theory", strategy_names)
-
-    def test_backend_pyinstaller_scripts_include_strategies_data_directory(self):
-        macos_script = (self.repo_root / "scripts" / "build-backend-macos.sh").read_text(
-            encoding="utf-8"
-        )
-        windows_script = (self.repo_root / "scripts" / "build-backend.ps1").read_text(
-            encoding="utf-8"
-        )
-
-        self.assertIn('--add-data "strategies:strategies"', macos_script)
-        self.assertIn("--add-data', 'strategies;strategies'", windows_script)
-        self.assertIn("_internal/strategies", macos_script)
-        self.assertIn("_internal\\strategies", windows_script)
+        self.assertIn("wyckoff_chan_dow", strategy_names)
 
 
 if __name__ == "__main__":

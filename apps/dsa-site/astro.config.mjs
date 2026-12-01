@@ -28,7 +28,6 @@ export default defineConfig({
     '/docs/source-docs-deploy-md': '/docs/deployment/docker/',
     '/docs/source-docs-deploy-webui-cloud-md': '/docs/deployment/cloud-webui/',
     '/docs/source-docs-docker-zeabur-deployment-md': '/docs/deployment/zeabur/',
-    '/docs/source-docs-desktop-package-md': '/docs/deployment/desktop-package/',
     '/docs/source-docs-llm-config-guide-md': '/docs/configuration/llm-guide/',
     '/docs/source-docs-llm-providers-md': '/docs/configuration/llm-providers/',
     '/docs/source-docs-notifications-md': '/docs/configuration/notifications/',
@@ -89,11 +88,6 @@ export default defineConfig({
               translations: { en: 'Quick Start' },
               slug: 'docs/getting-started/quick-start',
               badge: { text: '推荐', variant: 'tip' },
-            },
-            {
-              label: '小白桌面端教程',
-              translations: { en: 'Beginner Desktop Setup' },
-              slug: 'docs/getting-started/beginner-client',
             },
             {
               label: '最小环境变量',
@@ -237,11 +231,6 @@ export default defineConfig({
               label: '云服务器 WebUI 访问',
               translations: { en: 'Cloud WebUI Access' },
               slug: 'docs/deployment/cloud-webui',
-            },
-            {
-              label: '桌面端打包说明',
-              translations: { en: 'Desktop Packaging' },
-              slug: 'docs/deployment/desktop-package',
             },
             {
               label: '常见问题排查 FAQ',

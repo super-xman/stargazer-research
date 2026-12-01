@@ -80,7 +80,7 @@ for (const state of ['complete', 'missing-price', 'snapshot-error', 'invalid-top
       await expect(dashboard.getByText('总市值: --')).toBeVisible();
       await expect(dashboard.getByText('持仓: --')).toBeVisible();
       await expect(page.getByText('共 -- 项')).toBeVisible();
-      await expect(page.getByText('账户数: --')).toBeVisible();
+      await expect(page.getByText('持仓数: --')).toBeVisible();
       await expect(page.getByText('最新', { exact: true })).toHaveCount(0);
       await expect(page.getByText('持仓快照不可用', { exact: true })).toBeVisible();
     }

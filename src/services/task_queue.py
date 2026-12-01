@@ -18,7 +18,7 @@ import copy
 import logging
 import threading
 import uuid
-from concurrent.futures import ThreadPoolExecutor, Future
+from concurrent.futures import CancelledError, ThreadPoolExecutor, Future
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -28,6 +28,10 @@ if TYPE_CHECKING:
     from asyncio import Queue as AsyncQueue
 
 from data_provider.base import canonical_stock_code, normalize_stock_code
+from src.core.stock_execution_context import (
+    StockCancellationToken,
+    set_current_stock_cancellation,
+)
 from src.services.run_diagnostics import (
     activate_run_diagnostic_context,
     get_current_diagnostic_context,
@@ -37,6 +41,13 @@ from src.utils.analysis_metadata import SELECTION_SOURCES
 from src.services.stock_code_utils import resolve_index_stock_code_for_analysis
 
 logger = logging.getLogger(__name__)
+
+
+def _normalize_dedupe_skills(skills: Optional[List[str]]) -> Tuple[str, ...]:
+    """Normalize optional skill/strategy IDs into a deterministic dedupe signature."""
+    if not skills:
+        return ()
+    return tuple(sorted({s.strip() for s in skills if isinstance(s, str) and s.strip()}))
 
 
 def _dedupe_stock_code_key(stock_code: str) -> str:
@@ -52,6 +63,7 @@ def _dedupe_stock_code_key(stock_code: str) -> str:
 def _dedupe_task_key(
     stock_code: str,
     analysis_target: Optional[Any] = None,
+    skills: Optional[List[str]] = None,
 ) -> str:
     """
     Build the duplicate-detection key for a submitted task.
@@ -61,12 +73,24 @@ def _dedupe_task_key(
     registered CSI aliases converge to one key. Stock targets keep the legacy
     code-based key, preserving existing dedup semantics for
     ``600519``/``600519.SH`` and friends.
+
+    When explicit ``skills`` (strategies) are specified, include the normalized
+    skill signature in the key so multi-strategy cross-consultation (e.g.
+    submitting 4 distinct strategies for the same stock simultaneously) is
+    allowed while duplicate submissions of the same stock + same strategy are
+    still rejected.
     """
     from src.services.stock_list_parser import ParseStatus
 
     if analysis_target is not None and analysis_target.asset_type == ParseStatus.INDEX:
-        return analysis_target.canonical_id
-    return _dedupe_stock_code_key(stock_code)
+        base_key = analysis_target.canonical_id
+    else:
+        base_key = _dedupe_stock_code_key(stock_code)
+
+    normalized_skills = _normalize_dedupe_skills(skills)
+    if normalized_skills:
+        return f"{base_key}::skills={','.join(normalized_skills)}"
+    return base_key
 
 
 def asset_type_from_analysis_target(analysis_target: Optional[Any]) -> Optional[str]:
@@ -198,12 +222,24 @@ class DuplicateTaskError(Exception):
     """
     重复提交异常
     
-    当股票已在分析中时抛出此异常
+    当股票（及相同分析策略）已在分析中时抛出此异常
     """
-    def __init__(self, stock_code: str, existing_task_id: str):
+    def __init__(
+        self,
+        stock_code: str,
+        existing_task_id: str,
+        skills: Optional[List[str]] = None,
+    ):
         self.stock_code = stock_code
         self.existing_task_id = existing_task_id
-        super().__init__(f"股票 {stock_code} 正在分析中 (task_id: {existing_task_id})")
+        normalized_skills = _normalize_dedupe_skills(skills)
+        self.skills = list(normalized_skills) if normalized_skills else None
+        if normalized_skills:
+            skills_label = ", ".join(normalized_skills)
+            message = f"股票 {stock_code}（策略 {skills_label}）正在分析中 (task_id: {existing_task_id})"
+        else:
+            message = f"股票 {stock_code} 正在分析中 (task_id: {existing_task_id})"
+        super().__init__(message)
 
 
 class AnalysisTaskQueue:
@@ -241,6 +277,7 @@ class AnalysisTaskQueue:
         self._tasks: Dict[str, TaskInfo] = {}           # task_id -> TaskInfo
         self._analyzing_stocks: Dict[str, str] = {}     # dedupe_key -> task_id
         self._futures: Dict[str, Future] = {}           # task_id -> Future
+        self._cancel_tokens: Dict[str, StockCancellationToken] = {}  # task_id -> cancel token
         
         # SSE 订阅者列表（asyncio.Queue 实例）
         self._subscribers: List['AsyncQueue'] = []
@@ -333,33 +370,51 @@ class AnalysisTaskQueue:
     
     # ========== 任务提交与查询 ==========
     
-    def is_analyzing(self, stock_code: str) -> bool:
+    def is_analyzing(
+        self,
+        stock_code: str,
+        skills: Optional[List[str]] = None,
+    ) -> bool:
         """
         检查股票是否正在分析中
         
         Args:
             stock_code: 股票代码
+            skills: 可选分析策略列表；传入时按股票+策略精确判定，不传时只要该股票任意策略在分析中即返回 True
             
         Returns:
             True 表示正在分析中
         """
-        dedupe_key = _dedupe_stock_code_key(stock_code)
-        with self._data_lock:
-            return dedupe_key in self._analyzing_stocks
+        return self.get_analyzing_task_id(stock_code, skills=skills) is not None
     
-    def get_analyzing_task_id(self, stock_code: str) -> Optional[str]:
+    def get_analyzing_task_id(
+        self,
+        stock_code: str,
+        skills: Optional[List[str]] = None,
+    ) -> Optional[str]:
         """
         获取正在分析该股票的任务 ID
         
         Args:
             stock_code: 股票代码
+            skills: 可选分析策略列表；传入时按股票+策略精确匹配，不传时优先精确匹配无策略任务，否则返回该股票任意进行中的策略任务 ID
             
         Returns:
             任务 ID，如果没有则返回 None
         """
-        dedupe_key = _dedupe_stock_code_key(stock_code)
+        normalized_skills = _normalize_dedupe_skills(skills)
+        base_key = _dedupe_stock_code_key(stock_code)
         with self._data_lock:
-            return self._analyzing_stocks.get(dedupe_key)
+            if normalized_skills:
+                dedupe_key = f"{base_key}::skills={','.join(normalized_skills)}"
+                return self._analyzing_stocks.get(dedupe_key)
+            if base_key in self._analyzing_stocks:
+                return self._analyzing_stocks[base_key]
+            prefix = f"{base_key}::skills="
+            for key, task_id in self._analyzing_stocks.items():
+                if key.startswith(prefix):
+                    return task_id
+            return None
 
     def validate_selection_source(self, selection_source: Optional[str]) -> None:
         """
@@ -492,19 +547,27 @@ class AnalysisTaskQueue:
         with self._data_lock:
             for idx, stock_code in enumerate(canonical_codes):
                 analysis_target = targets_by_index.get(idx)
-                dedupe_key = _dedupe_task_key(stock_code, analysis_target)
+                task_skills = list(skills) if skills is not None else None
+                dedupe_key = _dedupe_task_key(stock_code, analysis_target, skills=task_skills)
                 if dedupe_key in self._analyzing_stocks:
                     existing_task_id = self._analyzing_stocks[dedupe_key]
-                    duplicates.append(DuplicateTaskError(stock_code, existing_task_id))
+                    duplicates.append(DuplicateTaskError(stock_code, existing_task_id, skills=task_skills))
                     continue
 
                 task_id = uuid.uuid4().hex
-                task_skills = list(skills) if skills is not None else None
+                resolved_stock_name = stock_name
+                if not resolved_stock_name:
+                    try:
+                        from src.data.stock_index_loader import get_index_stock_name
+
+                        resolved_stock_name = get_index_stock_name(stock_code)
+                    except Exception:
+                        resolved_stock_name = None
                 task_info = TaskInfo(
                     task_id=task_id,
                     trace_id=task_id,
                     stock_code=stock_code,
-                    stock_name=stock_name,
+                    stock_name=resolved_stock_name,
                     status=TaskStatus.PENDING,
                     message="任务已加入队列",
                     report_type=report_type,
@@ -521,6 +584,7 @@ class AnalysisTaskQueue:
                 )
                 self._tasks[task_id] = task_info
                 self._analyzing_stocks[dedupe_key] = task_id
+                self._cancel_tokens[task_id] = StockCancellationToken()
 
                 try:
                     future = self.executor.submit(
@@ -600,6 +664,9 @@ class AnalysisTaskQueue:
     def _rollback_submitted_tasks_locked(self, task_ids: List[str]) -> None:
         """回滚当前批次已创建但尚未稳定返回给调用方的任务。"""
         for task_id in task_ids:
+            cancel_token = self._cancel_tokens.pop(task_id, None)
+            if cancel_token is not None:
+                cancel_token.cancel()
             future = self._futures.pop(task_id, None)
             if future is not None:
                 future.cancel()
@@ -611,6 +678,7 @@ class AnalysisTaskQueue:
                 dedupe_key = task.dedupe_key or _dedupe_task_key(
                     task.stock_code,
                     getattr(task, "analysis_target", None),
+                    skills=getattr(task, "skills", None),
                 )
                 if self._analyzing_stocks.get(dedupe_key) == task_id:
                     del self._analyzing_stocks[dedupe_key]
@@ -628,6 +696,54 @@ class AnalysisTaskQueue:
         with self._data_lock:
             task = self._tasks.get(task_id)
             return task.copy() if task else None
+
+    def cancel_task(self, task_id: str) -> Optional[TaskInfo]:
+        """
+        Cancel a pending or processing analysis task.
+
+        Signals cooperative cancellation to the worker thread, attempts to cancel
+        the queued Future, releases the stock/strategy dedupe slot immediately,
+        and broadcasts a ``task_cancelled`` SSE event.
+        """
+        cancel_token: Optional[StockCancellationToken] = None
+        future: Optional[Future] = None
+        broadcast_payload: Optional[Dict[str, Any]] = None
+
+        with self._data_lock:
+            task = self._tasks.get(task_id)
+            if not task:
+                return None
+            if task.status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
+                return task.copy()
+
+            cancel_token = self._cancel_tokens.get(task_id)
+            future = self._futures.get(task_id)
+
+            task.status = TaskStatus.CANCELLED
+            task.completed_at = datetime.now()
+            task.error = None
+            task.message = "已取消分析"
+
+            dedupe_key = task.dedupe_key or _dedupe_task_key(
+                task.stock_code,
+                getattr(task, "analysis_target", None),
+                skills=getattr(task, "skills", None),
+            )
+            if self._analyzing_stocks.get(dedupe_key) == task_id:
+                del self._analyzing_stocks[dedupe_key]
+
+            broadcast_payload = task.to_dict()
+            task_snapshot = task.copy()
+
+        if cancel_token is not None:
+            cancel_token.cancel()
+        if future is not None:
+            future.cancel()
+        if broadcast_payload is not None:
+            self._broadcast_event("task_cancelled", broadcast_payload)
+            logger.info("[TaskQueue] Task cancelled: %s (%s)", task_id, task_snapshot.stock_code)
+
+        return task_snapshot
 
     def append_task_flow_event(
         self,
@@ -784,6 +900,16 @@ class AnalysisTaskQueue:
             task = self._tasks.get(task_id)
             if not task:
                 return None
+            cancel_token = self._cancel_tokens.get(task_id)
+            if (
+                task.status in (TaskStatus.CANCELLED, TaskStatus.CANCEL_REQUESTED)
+                or (cancel_token is not None and cancel_token.is_cancelled())
+            ):
+                self._cancel_tokens.pop(task_id, None)
+                return None
+            if cancel_token is None:
+                cancel_token = StockCancellationToken()
+                self._cancel_tokens[task_id] = cancel_token
             trace_id = task.trace_id or task_id
             analysis_phase = task.analysis_phase
             query_source = task.query_source or "api"
@@ -795,6 +921,9 @@ class AnalysisTaskQueue:
         
         self._broadcast_event("task_started", task.to_dict())
         
+        diag_token = None
+        cancel_ctx_set = False
+        prev_cancel_token: Optional[StockCancellationToken] = None
         try:
             # 导入分析服务（延迟导入避免循环依赖）
             from src.services.analysis_service import AnalysisService
@@ -805,7 +934,6 @@ class AnalysisTaskQueue:
             def _on_progress(progress: int, message: str) -> None:
                 self.update_task_progress(task_id, progress, message)
 
-            diag_token = None
             if get_current_diagnostic_context() is None:
                 diag_token = activate_run_diagnostic_context(
                     trace_id=trace_id,
@@ -815,43 +943,99 @@ class AnalysisTaskQueue:
                     trigger_source=query_source,
                     event_sink=lambda event: self.append_task_flow_event(task_id, event),
                 )
-            result = service.analyze_stock(
-                stock_code=stock_code,
-                report_type=report_type,
-                force_refresh=force_refresh,
-                query_id=task_id,
-                trace_id=trace_id,
-                send_notification=notify,
-                progress_callback=_on_progress,
-                skills=skills,
-                analysis_phase=analysis_phase,
-                query_source=query_source,
-                portfolio_context=portfolio_context,
-                report_language=report_language,
-                analysis_target=analysis_target,
-            )
+            prev_cancel_token = set_current_stock_cancellation(cancel_token)
+            cancel_ctx_set = True
+            try:
+                result = service.analyze_stock(
+                    stock_code=stock_code,
+                    report_type=report_type,
+                    force_refresh=force_refresh,
+                    query_id=task_id,
+                    trace_id=trace_id,
+                    send_notification=notify,
+                    progress_callback=_on_progress,
+                    skills=skills,
+                    analysis_phase=analysis_phase,
+                    query_source=query_source,
+                    portfolio_context=portfolio_context,
+                    report_language=report_language,
+                    analysis_target=analysis_target,
+                    allow_cached_reuse=(not force_refresh),
+                )
+            except TypeError:
+                # Backward compatibility for test stubs mocking AnalysisService.analyze_stock without allow_cached_reuse
+                result = service.analyze_stock(
+                    stock_code=stock_code,
+                    report_type=report_type,
+                    force_refresh=force_refresh,
+                    query_id=task_id,
+                    trace_id=trace_id,
+                    send_notification=notify,
+                    progress_callback=_on_progress,
+                    skills=skills,
+                    analysis_phase=analysis_phase,
+                    query_source=query_source,
+                    portfolio_context=portfolio_context,
+                    report_language=report_language,
+                    analysis_target=analysis_target,
+                )
             reset_run_diagnostic_context(diag_token)
             diag_token = None
-            
+
+            if cancel_token.is_cancelled():
+                with self._data_lock:
+                    task = self._tasks.get(task_id)
+                    if task:
+                        task.status = TaskStatus.CANCELLED
+                        task.completed_at = task.completed_at or datetime.now()
+                        task.message = "已取消分析"
+                        dedupe_key = task.dedupe_key or _dedupe_task_key(
+                            task.stock_code,
+                            getattr(task, "analysis_target", None),
+                            skills=getattr(task, "skills", None),
+                        )
+                        if self._analyzing_stocks.get(dedupe_key) == task_id:
+                            del self._analyzing_stocks[dedupe_key]
+                    self._cancel_tokens.pop(task_id, None)
+                self._cleanup_old_tasks()
+                return None
+
             if result:
+                reused_reason = (
+                    result.get("reused_reason")
+                    if isinstance(result, dict) and result.get("reused_cached_report")
+                    else None
+                )
+                done_message = (
+                    "已复用 10 分钟内同策略研报"
+                    if reused_reason == "recent_10m"
+                    else "当前市场已收盘，已复用最新同策略研报"
+                    if reused_reason == "market_closed"
+                    else "分析完成"
+                )
                 # 更新任务状态为完成
                 with self._data_lock:
                     task = self._tasks.get(task_id)
                     if task:
+                        if task.status == TaskStatus.CANCELLED:
+                            self._cancel_tokens.pop(task_id, None)
+                            return None
                         task.status = TaskStatus.COMPLETED
                         task.progress = 100
                         task.completed_at = datetime.now()
                         task.result = result
-                        task.message = "分析完成"
+                        task.message = done_message
                         task.stock_name = result.get("stock_name", task.stock_name)
                         
                         # 从分析中集合移除（使用 submit 时固化的 key，避免不一致残留）
                         dedupe_key = task.dedupe_key or _dedupe_task_key(
                             task.stock_code,
                             getattr(task, "analysis_target", None),
+                            skills=getattr(task, "skills", None),
                         )
-                        if dedupe_key in self._analyzing_stocks:
+                        if self._analyzing_stocks.get(dedupe_key) == task_id:
                             del self._analyzing_stocks[dedupe_key]
+                    self._cancel_tokens.pop(task_id, None)
                 
                 self._broadcast_event("task_completed", task.to_dict())
                 logger.info(f"[TaskQueue] Task completed: {task_id} ({stock_code})")
@@ -864,9 +1048,45 @@ class AnalysisTaskQueue:
                 # 分析返回空结果
                 raise Exception(service.last_error or "分析返回空结果")
                 
+        except CancelledError:
+            with self._data_lock:
+                task = self._tasks.get(task_id)
+                if task:
+                    task.status = TaskStatus.CANCELLED
+                    task.completed_at = task.completed_at or datetime.now()
+                    task.message = "已取消分析"
+                    dedupe_key = task.dedupe_key or _dedupe_task_key(
+                        task.stock_code,
+                        getattr(task, "analysis_target", None),
+                        skills=getattr(task, "skills", None),
+                    )
+                    if self._analyzing_stocks.get(dedupe_key) == task_id:
+                        del self._analyzing_stocks[dedupe_key]
+                self._cancel_tokens.pop(task_id, None)
+            self._cleanup_old_tasks()
+            return None
         except Exception as e:
-            if "diag_token" in locals():
+            if diag_token is not None:
                 reset_run_diagnostic_context(diag_token)
+                diag_token = None
+            if cancel_token.is_cancelled():
+                with self._data_lock:
+                    task = self._tasks.get(task_id)
+                    if task:
+                        task.status = TaskStatus.CANCELLED
+                        task.completed_at = task.completed_at or datetime.now()
+                        task.message = "已取消分析"
+                        dedupe_key = task.dedupe_key or _dedupe_task_key(
+                            task.stock_code,
+                            getattr(task, "analysis_target", None),
+                            skills=getattr(task, "skills", None),
+                        )
+                        if self._analyzing_stocks.get(dedupe_key) == task_id:
+                            del self._analyzing_stocks[dedupe_key]
+                    self._cancel_tokens.pop(task_id, None)
+                self._cleanup_old_tasks()
+                return None
+
             error_msg = str(e)
             logger.error(f"[TaskQueue] Task failed: {task_id} ({stock_code}), error: {error_msg}")
             
@@ -882,9 +1102,11 @@ class AnalysisTaskQueue:
                     dedupe_key = task.dedupe_key or _dedupe_task_key(
                         task.stock_code,
                         getattr(task, "analysis_target", None),
+                        skills=getattr(task, "skills", None),
                     )
-                    if dedupe_key in self._analyzing_stocks:
+                    if self._analyzing_stocks.get(dedupe_key) == task_id:
                         del self._analyzing_stocks[dedupe_key]
+                self._cancel_tokens.pop(task_id, None)
             
             self._broadcast_event("task_failed", task.to_dict())
             
@@ -892,6 +1114,11 @@ class AnalysisTaskQueue:
             self._cleanup_old_tasks()
             
             return None
+        finally:
+            if diag_token is not None:
+                reset_run_diagnostic_context(diag_token)
+            if cancel_ctx_set:
+                set_current_stock_cancellation(prev_cancel_token)
 
     def _execute_background_task(
         self,
@@ -1000,6 +1227,7 @@ class AnalysisTaskQueue:
                 del self._tasks[task.task_id]
                 if task.task_id in self._futures:
                     del self._futures[task.task_id]
+                self._cancel_tokens.pop(task.task_id, None)
                 removed += 1
             
             if removed > 0:

@@ -35,6 +35,7 @@ from typing import Optional, Dict, Any, List, Tuple
 
 import pandas as pd
 import requests
+_ORIG_AKSHARE_REQUESTS_GET = requests.get
 from tenacity import (
     retry,
     stop_after_attempt,
@@ -64,7 +65,8 @@ logger = logging.getLogger(__name__)
 SINA_REALTIME_ENDPOINT = "hq.sinajs.cn/list"
 TENCENT_REALTIME_ENDPOINT = "qt.gtimg.cn/q"
 _AKSHARE_HISTORY_CALL_TIMEOUT = 30.0
-_AKSHARE_MARKET_STATS_CALL_TIMEOUT = 30.0
+_AKSHARE_MARKET_STATS_CALL_TIMEOUT = 10.0
+_AKSHARE_BOARD_RANKING_CALL_TIMEOUT = 8.0
 _AKSHARE_TIMEOUT_PROCESS_JOIN_GRACE = 1.0
 _AKSHARE_TIMEOUT_PROCESS_START_METHOD = "spawn"
 
@@ -1432,8 +1434,12 @@ class AkshareFetcher(BaseFetcher):
                 f"endpoint={TENCENT_REALTIME_ENDPOINT}, symbol={symbol}"
             )
             
-            self._enforce_rate_limit()
-            response = requests.get(url, headers=headers, timeout=10)
+            if requests.get is not _ORIG_AKSHARE_REQUESTS_GET:
+                response = requests.get(url, headers=headers, timeout=10)
+            else:
+                from .tencent_fetcher import get_tencent_http_session
+
+                response = get_tencent_http_session().get(url, headers=headers, timeout=10)
             response.encoding = 'gbk'
             api_elapsed = time.time() - api_start
             
@@ -2268,13 +2274,17 @@ class AkshareFetcher(BaseFetcher):
             ]
             return top_sectors, bottom_sectors
         
-        # 优先东财接口
+        # 优先东财接口（限制单次超时，避免远程断连前挂起 40s+）
         try:
             self._set_random_user_agent()
             self._enforce_rate_limit()
 
             logger.info("[API Call] ak.stock_board_industry_name_em() fetching sector rankings...")
-            df = ak.stock_board_industry_name_em()
+            df = _akshare_call_with_timeout(
+                ak.stock_board_industry_name_em,
+                timeout=_AKSHARE_BOARD_RANKING_CALL_TIMEOUT,
+                call_name="ak.stock_board_industry_name_em",
+            )
             if df is not None and not df.empty:
                 change_col = '涨跌幅'
                 name = '板块名称'
@@ -2289,7 +2299,12 @@ class AkshareFetcher(BaseFetcher):
             self._enforce_rate_limit()
 
             logger.info("[API Call] ak.stock_sector_spot() fetching sector rankings (Sina)...")
-            df = ak.stock_sector_spot(indicator='行业')
+            df = _akshare_call_with_timeout(
+                ak.stock_sector_spot,
+                indicator='行业',
+                timeout=_AKSHARE_BOARD_RANKING_CALL_TIMEOUT,
+                call_name="ak.stock_sector_spot(行业)",
+            )
             if df is None or df.empty:
                 return None
             change_col = '涨跌幅'
@@ -2301,28 +2316,26 @@ class AkshareFetcher(BaseFetcher):
             return None
 
     def get_concept_rankings(self, n: int = 5) -> Optional[Tuple[List[Dict], List[Dict]]]:
-        """获取概念/题材涨跌榜。"""
+        """获取概念/题材涨跌榜（东财超时快速回退新浪概念）。"""
         import akshare as ak
 
-        try:
-            self._set_random_user_agent()
-            self._enforce_rate_limit()
-
-            logger.info("[API Call] ak.stock_board_concept_name_em() fetching concept rankings...")
-            df = ak.stock_board_concept_name_em()
-            if df is None or df.empty:
+        def _extract_top_bottom(
+            frame: pd.DataFrame,
+            *,
+            change_col: str,
+            name_col: str,
+        ) -> Optional[Tuple[List[Dict], List[Dict]]]:
+            if frame is None or frame.empty:
                 return None
-
-            change_col = '涨跌幅'
-            name_col = '板块名称'
-            if change_col not in df.columns or name_col not in df.columns:
+            if change_col not in frame.columns or name_col not in frame.columns:
                 return None
-
-            df = df.copy()
-            df[change_col] = pd.to_numeric(df[change_col], errors='coerce')
-            df = df.dropna(subset=[change_col])
-            top = df.nlargest(n, change_col)
-            bottom = df.nsmallest(n, change_col)
+            clean = frame.copy()
+            clean[change_col] = pd.to_numeric(clean[change_col], errors='coerce')
+            clean = clean.dropna(subset=[change_col])
+            if clean.empty:
+                return None
+            top = clean.nlargest(n, change_col)
+            bottom = clean.nsmallest(n, change_col)
             return (
                 [
                     {'name': str(row[name_col]), 'change_pct': float(row[change_col])}
@@ -2333,6 +2346,35 @@ class AkshareFetcher(BaseFetcher):
                     for _, row in bottom.iterrows()
                 ],
             )
+
+        try:
+            self._set_random_user_agent()
+            self._enforce_rate_limit()
+
+            logger.info("[API Call] ak.stock_board_concept_name_em() fetching concept rankings...")
+            df = _akshare_call_with_timeout(
+                ak.stock_board_concept_name_em,
+                timeout=_AKSHARE_BOARD_RANKING_CALL_TIMEOUT,
+                call_name="ak.stock_board_concept_name_em",
+            )
+            ranked = _extract_top_bottom(df, change_col='涨跌幅', name_col='板块名称')
+            if ranked is not None:
+                return ranked
+        except Exception as e:
+            logger.warning(f"[Akshare] Eastmoney concept rankings failed: {e}, trying Sina")
+
+        try:
+            self._set_random_user_agent()
+            self._enforce_rate_limit()
+
+            logger.info("[API Call] ak.stock_sector_spot() fetching concept rankings (Sina)...")
+            df = _akshare_call_with_timeout(
+                ak.stock_sector_spot,
+                indicator='概念',
+                timeout=_AKSHARE_BOARD_RANKING_CALL_TIMEOUT,
+                call_name="ak.stock_sector_spot(概念)",
+            )
+            return _extract_top_bottom(df, change_col='涨跌幅', name_col='板块')
         except Exception as e:
             logger.warning(f"[Akshare] Failed to fetch concept rankings: {e}")
             return None

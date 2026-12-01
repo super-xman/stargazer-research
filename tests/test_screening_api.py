@@ -2915,10 +2915,10 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
         self.assertEqual(pipeline_config.llm_max_candidates, 10)
         self.assertEqual(pipeline_config.daily_source, "auto")
         self.assertEqual(pipeline_config.daily_fetch_retries, 3)
-        self.assertEqual(pipeline_config.daily_fetch_max_workers, 1)
+        self.assertEqual(pipeline_config.daily_fetch_max_workers, 8)
         self.assertEqual(
             pipeline_config.snapshot_source_priority,
-            ["sina", "efinance", "akshare_em", "em_datacenter"],
+            ["tencent", "sina", "efinance", "akshare_em", "em_datacenter"],
         )
         self.assertEqual(pipeline_config.data_dir, screening_service.DSA_SCREENING_DATA_DIR)
         self.assertEqual(
@@ -3616,7 +3616,7 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
         with patch.dict(screening_service.os.environ, {"SNAPSHOT_SOURCE_PRIORITY": ""}, clear=False):
             env = screening_service._build_screening_runtime_env(config)
 
-        self.assertEqual(env["SNAPSHOT_SOURCE_PRIORITY"], "tushare,sina,efinance,akshare_em,em_datacenter")
+        self.assertEqual(env["SNAPSHOT_SOURCE_PRIORITY"], "tushare,tencent,sina,efinance,akshare_em,em_datacenter")
 
     def test_screening_runtime_env_preserves_responses_api_surface(self) -> None:
         config = Config(
@@ -3932,6 +3932,263 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
 
         self.assertEqual(caught.exception.status_code, 400)
         self.assertEqual(caught.exception.detail["error"], "screening_screen_rejected")
+
+    def test_multi_strategy_intersection_and_conflict_detection(self) -> None:
+        from src.services.screening.config import Config as PipelineConfig
+        from src.services.screening.pipeline import resolve_strategy_expression
+        from src.services.screening.strategy import load_all_strategies
+
+        catalog = load_all_strategies(PipelineConfig.from_env().strategies_dir)
+        merged, notes = resolve_strategy_expression("dual_low+shrink_pullback", catalog)
+        self.assertEqual(notes, [])
+        self.assertEqual(merged.name, "dual_low+shrink_pullback")
+        self.assertEqual(merged.screening.hard_filters.amount_min, 80000000)
+        self.assertEqual(merged.screening.hard_filters.pe_ttm_max, 15)
+        self.assertTrue(merged.screening.hard_filters.require_ma_bullish)
+        self.assertTrue(merged.screening.hard_filters.require_price_above_ma20)
+
+        _, conflict_notes = resolve_strategy_expression(
+            "volume_breakout+oversold_reversal",
+            catalog,
+        )
+        self.assertTrue(any("change_pct" in item for item in conflict_notes))
+
+    def test_custom_natural_language_parser_and_chip_removal(self) -> None:
+        from src.services.screening.config import Config as PipelineConfig
+        from src.services.screening.pipeline import (
+            _intersect_strategy_objects,
+            resolve_strategy_expression,
+        )
+        from src.services.screening.strategy import load_all_strategies
+        from src.services.screening_custom_parser import (
+            build_strategy_from_custom_spec,
+            normalize_custom_spec_payload,
+            parse_natural_language_screening_query,
+        )
+
+        spec = parse_natural_language_screening_query(
+            "PE低于20、市值100亿以上、站上20日均线的算力股",
+            enable_llm=False,
+        )
+        self.assertEqual(spec["hard_filters"]["pe_ttm_min"], 0.0)
+        self.assertEqual(spec["hard_filters"]["pe_ttm_max"], 20.0)
+        self.assertEqual(spec["hard_filters"]["market_cap_min"], 10_000_000_000.0)
+        self.assertTrue(spec["hard_filters"]["require_price_above_ma20"])
+        self.assertIn("算力", spec["board_keywords"])
+
+        chip_ids = [c["id"] for c in spec["chips"]]
+        self.assertIn("pe_ttm", chip_ids)
+        self.assertIn("market_cap", chip_ids)
+        self.assertIn("board:算力", chip_ids)
+
+        # Removing the PE chip rebuilds hard_filters cleanly without pe_ttm_max
+        trimmed = normalize_custom_spec_payload({
+            **spec,
+            "chips": [c for c in spec["chips"] if c["id"] != "pe_ttm"],
+        })
+        self.assertIsNotNone(trimmed)
+        assert trimmed is not None
+        self.assertNotIn("pe_ttm_max", trimmed["hard_filters"])
+        self.assertEqual(trimmed["hard_filters"]["market_cap_min"], 10_000_000_000.0)
+        self.assertEqual(trimmed["board_keywords"], ["算力"])
+
+        pure_custom = build_strategy_from_custom_spec(trimmed, market="cn")
+        self.assertTrue(pure_custom.name.startswith("自定义："))
+        self.assertEqual(pure_custom.category, "custom")
+        self.assertEqual(pure_custom.screening.hard_filters.market_cap_min, 10_000_000_000.0)
+
+        catalog = load_all_strategies(PipelineConfig.from_env().strategies_dir)
+        base_strat, base_notes = resolve_strategy_expression("dual_low", catalog)
+        self.assertEqual(base_notes, [])
+        custom_full = build_strategy_from_custom_spec(spec, market="cn")
+        intersected, inter_notes = _intersect_strategy_objects([base_strat, custom_full])
+        self.assertEqual(inter_notes, [])
+        self.assertTrue(intersected.name.startswith("dual_low+自定义："))
+        # min(dual_low pe_ttm_max=15, custom pe_ttm_max=20) == 15
+        self.assertEqual(intersected.screening.hard_filters.pe_ttm_max, 15.0)
+        # max(dual_low market_cap_min=50亿, custom market_cap_min=100亿) == 100亿
+        self.assertEqual(intersected.screening.hard_filters.market_cap_min, 10_000_000_000.0)
+
+    def test_custom_parse_endpoint_and_default_max_results_three(self) -> None:
+        config = self._config(enabled=True)
+        fake_module = _make_screening_core(
+            screen=MagicMock(return_value={"candidates": []}),
+        )
+        with (
+            _patch_screening_core(fake_module),
+            patch(
+                "src.services.screening_custom_parser._try_llm_refine_custom_query",
+                return_value=None,
+            ),
+        ):
+            parsed = screening_endpoint.screening_custom_parse(
+                screening_endpoint.ScreeningCustomParseRequest(
+                    query="PB小于1.5且换手率大于2%的半导体股",
+                    market="cn",
+                ),
+                config=config,
+            )
+            self.assertEqual(parsed["query"], "PB小于1.5且换手率大于2%的半导体股")
+            self.assertEqual(parsed["hard_filters"]["pb_max"], 1.5)
+            self.assertEqual(parsed["hard_filters"]["turnover_rate_min"], 2.0)
+            self.assertIn("半导体", parsed["board_keywords"])
+
+            # Default ScreeningScreenRequest() uses max_results=3
+            self._screen(config, strategy="custom", custom_spec=parsed)
+
+        call_kwargs = fake_module.screen.call_args.kwargs
+        self.assertEqual(call_kwargs["max_output"], 3)
+        self.assertIn("custom_spec", call_kwargs["context"])
+        self.assertEqual(call_kwargs["context"]["custom_spec"]["board_keywords"], ["半导体"])
+
+    def test_hotspot_missing_quote_never_mislabels_stock_as_laggard_and_tencent_enriches(self) -> None:
+        from src.services.screening import hotspot as sh
+
+        raw_df = pd.DataFrame([{"code": "688409", "name": "富创精密", "change_pct": None}])
+        normalized = sh._normalize_stock_rows(raw_df)
+        self.assertEqual(len(normalized), 1)
+        self.assertEqual(normalized[0].hot_stock_score, 0.0)
+        assigned = sh.assign_stock_roles(normalized)
+        self.assertNotEqual(assigned[0].role, "掉队")
+        self.assertEqual(assigned[0].role, "概念股")
+
+        provider = screening_service.DsaEastMoneyHotspotProvider()
+        fake_resp = MagicMock()
+        fake_resp.raise_for_status.return_value = None
+        # Fields: 1=name, 2=code, 3=price, 32=chg%, 37=amt_wan, 38=turnover, 49=vr
+        fields = ["0"] * 52
+        fields[1] = "富创精密"
+        fields[2] = "688409"
+        fields[3] = "130.72"
+        fields[32] = "4.85"
+        fields[37] = "90705"
+        fields[38] = "5.28"
+        fields[49] = "2.10"
+        fake_resp.text = f'v_sh688409="{"~".join(fields)}";\n'
+        with patch("requests.get", return_value=fake_resp):
+            enriched = provider._enrich_constituents_with_tencent_quotes(raw_df)
+        self.assertAlmostEqual(float(enriched.iloc[0]["change_pct"]), 4.85)
+        self.assertAlmostEqual(float(enriched.iloc[0]["amount"]), 907_050_000.0)
+        self.assertAlmostEqual(float(enriched.iloc[0]["turnover_rate"]), 5.28)
+
+    def test_hotspot_provider_falls_back_to_sina_boards_on_eastmoney_disconnect(self) -> None:
+        provider = screening_service.DsaEastMoneyHotspotProvider()
+        sina_resp = MagicMock()
+        sina_resp.raise_for_status.return_value = None
+        sina_payload = '{"gn_gkm":"gn_gkm,光刻机,15,50.0,1.5,4.12,10000,500000,sh688409,8.5,130.0,10.0,富创精密"}'
+        sina_resp.content = f"var S_Finance_bankuai_class = {sina_payload}".encode("gbk")
+        provider._session.get = MagicMock(return_value=sina_resp)
+
+        with (
+            patch.object(provider, "_fetch_board_changes_with_fallback", return_value=pd.DataFrame()),
+            patch.object(provider, "_fetch_rankings_with_fallback", return_value=pd.DataFrame()),
+            patch.object(provider, "_fetch_board_names", side_effect=ConnectionError("RemoteDisconnected")),
+        ):
+            frame = provider.stock_board_concept_name_em()
+
+        self.assertFalse(frame.empty)
+        self.assertEqual(frame.iloc[0]["name"], "光刻机")
+        self.assertAlmostEqual(float(frame.iloc[0]["change_pct"]), 4.12)
+        self.assertEqual(provider._lookup_cached_sina_node("光刻机"), "gn_gkm")
+
+    def test_hotspot_provider_filters_micro_and_st_boards_from_push2(self) -> None:
+        provider = screening_service.DsaEastMoneyHotspotProvider()
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = {
+            "data": {
+                "diff": [
+                    {"f12": "BK1469", "f14": "涂料", "f3": 5.82, "f104": 2, "f105": 0, "f128": "*ST亚士"},
+                    {"f12": "BK0511", "f14": "ST股", "f3": 1.2, "f104": 100, "f105": 80, "f128": "*ST发展"},
+                    {"f12": "BK0890", "f14": "MLCC", "f3": 2.94, "f104": 32, "f105": 10, "f128": "双星新材"},
+                ]
+            }
+        }
+        provider._session.get = MagicMock(return_value=resp)
+        frame = provider._fetch_board_names(source_fs="m:90 t:3 f:!50")
+        self.assertEqual(list(frame["name"]), ["MLCC"])
+        self.assertEqual(frame.iloc[0]["leader"], "双星新材")
+
+    def test_hotspot_detail_fresh_cache_fast_path_warms_board_codes_without_unbound_row(self) -> None:
+        from src.services.screening.hotspot import get_hotspot_detail
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_path = Path(tmpdir) / "hotspots.json"
+            cache_path.write_text(
+                json.dumps(
+                    {
+                        "cached_at": "2026-12-01T12:00:00",
+                        "hotspots": [
+                            {
+                                "topic": "MLCC",
+                                "name": "MLCC",
+                                "canonical_topic": "MLCC",
+                                "source": "concept",
+                                "rank": 1,
+                                "change_pct": 2.94,
+                                "heat_score": 88.0,
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            class _FastPathProvider:
+                def __init__(self) -> None:
+                    self.board_codes: dict[str, str] = {}
+                    self.fetch_board_names_calls: list[str] = []
+                    self.full_summary_calls = 0
+
+                def _lookup_cached_board_code(self, topic: str) -> str:
+                    return self.board_codes.get(topic, "")
+
+                def _fetch_board_names(self, *, source_fs: str) -> pd.DataFrame:
+                    self.fetch_board_names_calls.append(source_fs)
+                    self.board_codes["MLCC"] = "BK0890"
+                    return pd.DataFrame([{"name": "MLCC", "change_pct": 2.94}])
+
+                def stock_board_concept_name_em(self) -> pd.DataFrame:
+                    self.full_summary_calls += 1
+                    return pd.DataFrame()
+
+                def stock_board_concept_cons_em(self, symbol: str) -> pd.DataFrame:
+                    if symbol == "MLCC" and self.board_codes.get("MLCC") == "BK0890":
+                        return pd.DataFrame(
+                            [
+                                {
+                                    "代码": "688260",
+                                    "名称": "昀冢科技",
+                                    "涨跌幅": 15.24,
+                                    "成交额": 671774472.0,
+                                    "换手率": 8.95,
+                                    "量比": 2.5,
+                                },
+                                {
+                                    "代码": "300726",
+                                    "名称": "宏达电子",
+                                    "涨跌幅": 10.19,
+                                    "成交额": 766181343.65,
+                                    "换手率": 8.23,
+                                    "量比": 5.12,
+                                },
+                            ]
+                        )
+                    return pd.DataFrame()
+
+            provider = _FastPathProvider()
+            detail = get_hotspot_detail(
+                "MLCC",
+                provider=provider,
+                fallback_cache_path=cache_path,
+            )
+
+            self.assertEqual(provider.full_summary_calls, 0)
+            self.assertEqual(provider.fetch_board_names_calls, ["m:90 t:3 f:!50"])
+            self.assertFalse(detail.summary.stale)
+            self.assertEqual(len(detail.stocks), 2)
+            self.assertEqual(detail.stocks[0].name, "昀冢科技")
 
 
 if __name__ == "__main__":

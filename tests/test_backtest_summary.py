@@ -47,6 +47,52 @@ class BacktestSummaryTestCase(unittest.TestCase):
         # ambiguous_rate denominator should be 2 (any target applicable)
         self.assertEqual(summary["ambiguous_rate"], 0.0)
 
+    def test_separates_offensive_long_return_defensive_avoidance_and_excess_return(self) -> None:
+        rows = [
+            FakeRow(
+                position_recommendation="long",
+                outcome="win",
+                direction_correct=True,
+                stock_return_pct=8.0,
+                simulated_return_pct=10.0,
+                operation_advice="买入",
+            ),
+            FakeRow(
+                position_recommendation="cash",
+                outcome="loss",
+                direction_correct=False,
+                stock_return_pct=-12.0,
+                simulated_return_pct=0.0,
+                operation_advice="观望",
+            ),
+            FakeRow(
+                position_recommendation="cash",
+                outcome="loss",
+                direction_correct=False,
+                stock_return_pct=4.0,
+                simulated_return_pct=0.0,
+                operation_advice="卖出",
+            ),
+        ]
+
+        summary = BacktestEngine.compute_summary(
+            results=rows,
+            scope="overall",
+            code="__overall__",
+            eval_window_days=10,
+            engine_version="v1.1",
+        )
+
+        self.assertEqual(summary["avg_stock_return_pct"], 0.0)
+        self.assertAlmostEqual(summary["avg_simulated_return_pct"], 3.3333, places=4)
+        self.assertAlmostEqual(summary["excess_return_pct"], 3.3333, places=4)
+        # Long offensive return is undiluted by 0% cash rows:
+        self.assertEqual(summary["avg_long_return_pct"], 10.0)
+        # Cash avoidance: 1 of 2 cash calls avoided loss (-12% vs +4%), average avoided = (+12 - 4)/2 = +4.0%
+        self.assertEqual(summary["cash_avoid_count"], 1)
+        self.assertEqual(summary["cash_avoid_rate_pct"], 50.0)
+        self.assertEqual(summary["avg_cash_avoided_pct"], 4.0)
+
 
 if __name__ == "__main__":
     unittest.main()

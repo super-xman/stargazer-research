@@ -4,7 +4,9 @@
 """Main pipeline — orchestrates L1 → L2 → result."""
 
 import copy
+import dataclasses
 import logging
+import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,7 +27,14 @@ from src.services.screening.filter import (
     without_daily_filters,
 )
 from src.services.screening.industry import enrich_industry_concepts
-from src.services.screening.models import Pick, ScreenResult
+from src.services.screening.models import (
+    HardFilterConfig,
+    Pick,
+    ScreenResult,
+    ScreeningConfig,
+    Strategy,
+    StrategyStyle,
+)
 from src.services.screening.normalize import (
     normalize_code,
     safe_bool as _safe_bool,
@@ -46,6 +55,183 @@ from src.services.screening.snapshot import fetch_snapshot_with_fallback
 from src.services.screening.strategy import load_all_strategies
 
 logger = logging.getLogger(__name__)
+
+
+def _merge_profile_dicts(dicts: list[dict[str, object]]) -> dict[str, object]:
+    merged: dict[str, object] = {}
+    keys = list(dict.fromkeys(key for item in dicts for key in item.keys()))
+    for key in keys:
+        present = [item[key] for item in dicts if key in item and item[key] is not None]
+        if not present:
+            continue
+        if all(isinstance(val, (int, float)) and not isinstance(val, bool) for val in present):
+            merged[key] = round(sum(float(val) for val in present) / len(present), 4)
+        else:
+            merged[key] = copy.deepcopy(present[0])
+    return merged
+
+
+def _merge_portfolio_profiles(dicts: list[dict[str, object]]) -> dict[str, object]:
+    merged = _merge_profile_dicts(dicts)
+    max_bucket_vals = [
+        int(item["max_same_bucket"])
+        for item in dicts
+        if isinstance(item.get("max_same_bucket"), (int, float))
+    ]
+    if max_bucket_vals:
+        merged["max_same_bucket"] = min(max_bucket_vals)
+    penalty_vals = [
+        float(item["concentration_penalty"])
+        for item in dicts
+        if isinstance(item.get("concentration_penalty"), (int, float))
+    ]
+    if penalty_vals:
+        merged["concentration_penalty"] = max(penalty_vals)
+    merged_buckets: dict[str, list[str]] = {}
+    for item in dicts:
+        buckets = item.get("buckets")
+        if isinstance(buckets, dict):
+            for bucket_name, keywords in buckets.items():
+                if isinstance(keywords, list):
+                    existing = merged_buckets.setdefault(str(bucket_name), [])
+                    for kw in keywords:
+                        kw_str = str(kw)
+                        if kw_str not in existing:
+                            existing.append(kw_str)
+    if merged_buckets:
+        merged["buckets"] = merged_buckets
+    return merged
+
+
+def _intersect_strategy_objects(selected: list[Strategy]) -> tuple[Strategy, list[str]]:
+    if len(selected) == 1:
+        return selected[0], []
+
+    hf_kwargs: dict[str, object] = {}
+    notes: list[str] = []
+
+    for field_info in dataclasses.fields(HardFilterConfig):
+        fname = field_info.name
+        vals = [getattr(s.screening.hard_filters, fname) for s in selected]
+        if fname in {"exclude_st", "require_ma_bullish", "require_price_above_ma20"}:
+            hf_kwargs[fname] = any(bool(v) for v in vals)
+        elif fname.endswith("_whitelist"):
+            lists = [v for v in vals if v is not None]
+            if not lists:
+                hf_kwargs[fname] = None
+            else:
+                common = [item for item in lists[0] if all(item in other for other in lists[1:])]
+                hf_kwargs[fname] = common
+                if not common:
+                    notes.append(f"Mutually exclusive whitelist filter on {fname}")
+        elif fname.endswith("_min"):
+            nums = [v for v in vals if v is not None]
+            hf_kwargs[fname] = max(nums) if nums else None
+        elif fname.endswith("_max"):
+            nums = [v for v in vals if v is not None]
+            hf_kwargs[fname] = min(nums) if nums else None
+        else:
+            non_none = [v for v in vals if v is not None]
+            hf_kwargs[fname] = non_none[0] if non_none else None
+
+    for fname, fval in list(hf_kwargs.items()):
+        if fname.endswith("_min") and isinstance(fval, (int, float)):
+            base = fname[:-4]
+            max_val = hf_kwargs.get(f"{base}_max")
+            if isinstance(max_val, (int, float)) and fval > max_val:
+                notes.append(
+                    f"Mutually exclusive hard filter range on {base}: min={fval} > max={max_val}"
+                )
+
+    first_markets = selected[0].screening.market_scope
+    common_markets = [
+        m for m in first_markets if all(m in s.screening.market_scope for s in selected[1:])
+    ]
+    factor_keys = list(
+        dict.fromkeys(k for s in selected for k in s.screening.factor_weights.keys())
+    )
+    merged_weights = {
+        k: round(
+            sum(float(s.screening.factor_weights.get(k, 0.0)) for s in selected) / len(selected),
+            6,
+        )
+        for k in factor_keys
+    }
+    avg_tech_weight = round(
+        sum(float(s.screening.tech_weight) for s in selected) / len(selected),
+        4,
+    )
+    combined_hints = "\n".join(
+        f"[{s.display_name}] {s.screening.ranking_hints.strip()}"
+        for s in selected
+        if s.screening.ranking_hints and s.screening.ranking_hints.strip()
+    )
+    categories = {s.category for s in selected if s.category}
+
+    synthesized = Strategy(
+        name="+".join(s.name for s in selected),
+        display_name=" ∩ ".join(s.display_name for s in selected),
+        description="；".join(s.description for s in selected if s.description),
+        version="+".join(f"{s.name}:{s.version}" for s in selected),
+        category=selected[0].category if len(categories) == 1 else "composite",
+        tags=list(dict.fromkeys(tag for s in selected for tag in s.tags)),
+        analysis_skills=list(
+            dict.fromkeys(sk for s in selected for sk in s.analysis_skills)
+        ),
+        style=StrategyStyle(
+            risk_profile=selected[0].style.risk_profile,
+            holding_period=selected[0].style.holding_period,
+            execution_style="intersection",
+            market_regime=list(
+                dict.fromkeys(r for s in selected for r in s.style.market_regime)
+            ),
+            capital_profile=selected[0].style.capital_profile,
+            ui_badge="交集",
+        ),
+        screening=ScreeningConfig(
+            enabled=all(s.screening.enabled for s in selected),
+            market_scope=common_markets,
+            hard_filters=HardFilterConfig(**hf_kwargs),
+            tech_weight=avg_tech_weight,
+            factor_weights=merged_weights,
+            scoring_profile=_merge_profile_dicts([s.screening.scoring_profile for s in selected]),
+            risk_profile=_merge_profile_dicts([s.screening.risk_profile for s in selected]),
+            portfolio_profile=_merge_portfolio_profiles(
+                [s.screening.portfolio_profile for s in selected]
+            ),
+            scorecard_profile=_merge_profile_dicts(
+                [s.screening.scorecard_profile for s in selected]
+            ),
+            event_profile=_merge_profile_dicts([s.screening.event_profile for s in selected]),
+            ranking_hints=combined_hints,
+            max_output=max(s.screening.max_output for s in selected),
+        ),
+    )
+    return synthesized, notes
+
+
+def resolve_strategy_expression(
+    strategy_expr: str,
+    strategies: dict[str, Strategy],
+) -> tuple[Strategy, list[str]]:
+    """Resolve a single strategy ID or a '+'/','-joined multi-strategy intersection."""
+    clean_expr = (strategy_expr or "").strip()
+    if clean_expr in strategies:
+        return strategies[clean_expr], []
+
+    raw_parts = [part.strip() for part in re.split(r"[+,]", clean_expr) if part.strip()]
+    unique_ids = list(dict.fromkeys(raw_parts))
+    available = ", ".join(strategies.keys()) or "(none)"
+    if not unique_ids:
+        raise ValueError(f"Strategy '{strategy_expr}' not found. Available: {available}")
+    for sid in unique_ids:
+        if sid not in strategies:
+            raise ValueError(f"Strategy '{sid}' not found. Available: {available}")
+    if len(unique_ids) == 1:
+        return strategies[unique_ids[0]], []
+
+    selected = [strategies[sid] for sid in unique_ids]
+    return _intersect_strategy_objects(selected)
 
 
 def screen(
@@ -118,13 +304,34 @@ def screen(
     run_id = uuid.uuid4().hex[:12]
     degradation: list[str] = []
 
-    # 1. Load strategy
+    # 1. Load strategy (single ID, '+'/','-joined intersection, or custom_spec)
     strategies = load_all_strategies(config.strategies_dir)
-    if strategy not in strategies:
-        available = ", ".join(strategies.keys()) or "(none)"
-        raise ValueError(f"Strategy '{strategy}' not found. Available: {available}")
+    raw_custom_spec = (context or {}).get("custom_spec") if isinstance(context, dict) else None
+    custom_board_keywords: list[str] = []
+    if raw_custom_spec is not None:
+        from src.services.screening_custom_parser import (
+            build_strategy_from_custom_spec,
+            normalize_custom_spec_payload,
+        )
 
-    strat = strategies[strategy]
+        normalized_custom = normalize_custom_spec_payload(raw_custom_spec)
+        if normalized_custom is not None:
+            custom_board_keywords = list(normalized_custom.get("board_keywords") or [])
+            custom_strat = build_strategy_from_custom_spec(normalized_custom, market=market)
+            clean_strategy = (strategy or "").strip()
+            if not clean_strategy or clean_strategy == "custom":
+                strat = custom_strat
+                strategy_notes: list[str] = []
+            else:
+                base_strat, base_notes = resolve_strategy_expression(clean_strategy, strategies)
+                strat, inter_notes = _intersect_strategy_objects([base_strat, custom_strat])
+                strategy_notes = [*base_notes, *inter_notes]
+        else:
+            strat, strategy_notes = resolve_strategy_expression(strategy, strategies)
+    else:
+        strat, strategy_notes = resolve_strategy_expression(strategy, strategies)
+    degradation.extend(strategy_notes)
+    strategy = strat.name
     screening = strat.screening
     if market not in screening.market_scope:
         raise ValueError(
@@ -167,6 +374,8 @@ def screen(
         else config.industry_provider
     )
     effective_industry_provider = str(effective_industry_provider or "none").strip().lower()
+    if custom_board_keywords and effective_industry_provider in {"", "none", "off", "false"} and market == "cn":
+        effective_industry_provider = "akshare"
     if effective_industry_map_files or effective_industry_provider not in {"", "none", "off", "false"}:
         snapshot_df, industry_notes = enrich_industry_concepts(
             snapshot_df,
@@ -200,6 +409,25 @@ def screen(
                 + _format_filter_waterfall(snapshot_waterfall)
             )
     df = apply_hard_filters(snapshot_df, snapshot_filters)
+    if custom_board_keywords and not df.empty:
+        text_cols = [col for col in ("industry", "concepts", "name") if col in df.columns]
+        if text_cols:
+            has_board_labels = any(
+                col in df.columns and df[col].fillna("").astype(str).str.strip().ne("").any()
+                for col in ("industry", "concepts")
+            )
+            combined_text = df[text_cols[0]].fillna("").astype(str)
+            for extra_col in text_cols[1:]:
+                combined_text = combined_text + " " + df[extra_col].fillna("").astype(str)
+            pattern = "|".join(re.escape(kw) for kw in custom_board_keywords if kw)
+            if pattern:
+                board_mask = combined_text.str.contains(pattern, case=False, na=False)
+                if board_mask.any() or has_board_labels:
+                    df = df[board_mask].copy()
+                else:
+                    degradation.append(
+                        f"Board keyword filter deferred to L2 ranking (snapshot lacks board labels): {', '.join(custom_board_keywords)}"
+                    )
     after_filter_count = len(df)
     _emit_progress(
         progress_callback,
@@ -232,21 +460,53 @@ def screen(
         provisional = _sort_screened_candidates(compute_screen_scores(df, screening), screening)
         enrich_count = min(daily_limit, len(provisional))
         daily_candidates = provisional.head(enrich_count)
+        _emit_progress(
+            progress_callback,
+            43,
+            f"正在拉取前 {enrich_count} 只候选日K计算技术指标 (0/{enrich_count})",
+        )
+        step_stride = max(1, enrich_count // 8)
+
+        def _on_daily_progress(done: int, total: int) -> None:
+            if total <= 0:
+                return
+            if done < total and done % step_stride != 0:
+                return
+            pct = min(50, 43 + int((done / total) * 7))
+            _emit_progress(
+                progress_callback,
+                pct,
+                f"正在拉取候选日K计算技术指标 ({done}/{total})",
+            )
+
+        stale_snapshot_trade_date = (
+            str(snapshot_df.attrs.get("snapshot_trade_date") or "").strip()
+            if bool(snapshot_df.attrs.get("stale"))
+            else ""
+        )
+        enrich_kwargs: dict[str, object] = {
+            "max_rows": enrich_count,
+            "lookback_days": config.daily_lookback_days,
+            "source": config.daily_source,
+            "fetch_retries": config.daily_fetch_retries,
+            "cache_dir": config.daily_history_cache_dir,
+            "cache_ttl_seconds": config.daily_history_cache_ttl_hours * 3600,
+            "max_workers": config.daily_fetch_max_workers,
+            "history_fetcher": daily_history_fetcher,
+            "progress_callback": _on_daily_progress,
+        }
+        if stale_snapshot_trade_date:
+            enrich_kwargs["as_of_date"] = stale_snapshot_trade_date
         try:
             enriched = enrich_daily_features(
                 daily_candidates,
-                max_rows=enrich_count,
-                lookback_days=config.daily_lookback_days,
-                source=config.daily_source,
-                fetch_retries=config.daily_fetch_retries,
-                cache_dir=config.daily_history_cache_dir,
-                cache_ttl_seconds=config.daily_history_cache_ttl_hours * 3600,
-                max_workers=config.daily_fetch_max_workers,
-                history_fetcher=daily_history_fetcher,
+                **enrich_kwargs,
             )
             daily_enriched = True
             daily_errors = [str(item) for item in enriched.attrs.get("daily_errors", [])]
             daily_enrich_count = int(enriched.attrs.get("daily_success_count", len(enriched)))
+            daily_aligned_count = int(enriched.attrs.get("daily_aligned_count", 0) or 0)
+            daily_as_of_date = str(enriched.attrs.get("daily_as_of_date") or "").strip()
             daily_source_counts = dict(enriched.attrs.get("daily_source_counts", {}) or {})
             daily_quality_flag_counts = dict(enriched.attrs.get("daily_quality_flag_counts", {}) or {})
             daily_source_order_notes = [str(item) for item in enriched.attrs.get("daily_source_order_notes", [])]
@@ -257,6 +517,11 @@ def screen(
                 f"Daily K-line enrichment attempted {enrich_count} candidates, "
                 f"succeeded {daily_enrich_count} of {after_filter_count} snapshot-filtered candidates"
             )
+            if daily_aligned_count > 0 and daily_as_of_date:
+                degradation.append(
+                    f"Daily K-line aligned to stale snapshot trade date {daily_as_of_date} "
+                    f"({daily_aligned_count} candidates)"
+                )
             if daily_source_counts:
                 source_summary = ", ".join(
                     f"{name}={count}" for name, count in sorted(daily_source_counts.items())
@@ -290,6 +555,11 @@ def screen(
                 )
                 df = apply_hard_filters(enriched, screening.hard_filters)
                 after_filter_count = len(df)
+                _emit_progress(
+                    progress_callback,
+                    51,
+                    f"日K技术筛选完成，命中 {after_filter_count} 条候选",
+                )
                 if daily_filter_rejections:
                     degradation.append(
                         "Daily hard-filter rejections: "

@@ -136,7 +136,6 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
     backend_tests_job = ci["jobs"]["backend-tests"]
     backend_gate_job = ci["jobs"]["backend-gate"]
     docker_job = ci["jobs"]["docker-build"]
-    desktop_tests_job = ci["jobs"]["desktop-tests"]
     web_gate_job = ci["jobs"]["web-gate"]
     ci_gate_job = ci["jobs"]["ci-gate"]
     assert "push" in ci["on"]
@@ -155,8 +154,6 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
     assert backend_gate_job["if"] == "always()"
     assert docker_job["needs"] == ["changes"]
     assert docker_job["if"] == "needs.changes.outputs.docker == 'true'"
-    assert desktop_tests_job["needs"] == ["changes"]
-    assert desktop_tests_job["if"] == "needs.changes.outputs.desktop == 'true'"
     assert web_gate_job["needs"] == ["changes"]
     assert any(step.get("run") == "npm test" for step in web_gate_job["steps"])
     assert any(
@@ -173,11 +170,8 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
         "ai-governance",
         "backend-gate",
         "web-gate",
-        "desktop-tests",
         "site-gate",
         "docker-build",
-        "desktop-futu-package-windows",
-        "desktop-futu-package-macos",
     }
 
     install_step = next(
@@ -235,7 +229,7 @@ def test_backend_filter_covers_mixed_changes_and_shared_web_assets() -> None:
         Loader=yaml.BaseLoader,
     )["site_code"]
 
-    def outputs(changed_paths: list[str]) -> tuple[bool, bool, bool, bool]:
+    def outputs(changed_paths: list[str]) -> tuple[bool, bool, bool]:
         backend = (
             _filter_output(changed_paths, backend_filters)
             or _filter_output(changed_paths, filters["backend_contract_assets"])
@@ -245,34 +239,30 @@ def test_backend_filter_covers_mixed_changes_and_shared_web_assets() -> None:
             backend,
             _filter_output(changed_paths, filters["docker"]),
             _filter_output(changed_paths, frontend_filters),
-            _filter_output(changed_paths, filters["futu_packaging"]),
         )
 
     assert backend_filter_step["with"]["predicate-quantifier"] == "every"
-    assert outputs(["docs/CHANGELOG.md"]) == (True, False, False, False)
+    assert outputs(["docs/CHANGELOG.md"]) == (True, False, False)
     assert outputs(["docs/architecture/api_spec.json"])[0] is True
     assert outputs(["docs/alerts.md"])[0] is True
     assert outputs(["tests/fixtures/notification_reports/aggregate_report.md"])[0] is True
     assert outputs(["THIRD_PARTY_NOTICES.md"])[0] is True
-    assert outputs(["docs/CONTRIBUTING.md"]) == (False, False, False, False)
-    assert outputs(["README.md"]) == (False, False, False, False)
-    assert outputs(["LICENSE"]) == (False, False, False, False)
-    assert outputs(["apps/dsa-web/README.md"]) == (False, False, False, False)
-    assert outputs(["apps/dsa-desktop/README.md"]) == (False, False, False, False)
-    assert outputs(["src/config.py"]) == (True, True, False, False)
-    assert outputs(["requirements.txt"]) == (True, True, False, True)
-    assert outputs(["apps/dsa-web/src/App.tsx"]) == (False, True, True, False)
+    assert outputs(["docs/CONTRIBUTING.md"]) == (False, False, False)
+    assert outputs(["README.md"]) == (False, False, False)
+    assert outputs(["LICENSE"]) == (False, False, False)
+    assert outputs(["apps/dsa-web/README.md"]) == (False, False, False)
+    assert outputs(["src/config.py"]) == (True, True, False)
+    assert outputs(["requirements.txt"]) == (True, True, False)
+    assert outputs(["apps/dsa-web/src/App.tsx"]) == (False, True, True)
     assert outputs(["apps/dsa-web/src/App.tsx", "docs/CHANGELOG.md"]) == (
         True,
         True,
         True,
-        False,
     )
     assert outputs(["apps/dsa-web/src/App.tsx", "src/config.py"]) == (
         True,
         True,
         True,
-        False,
     )
     assert outputs(["apps/dsa-web/public/stocks.index.json"])[0] is True
     assert outputs(["apps/dsa-web/public/runtime/new-asset.json"])[0] is True
@@ -314,14 +304,10 @@ def test_release_workflow_unifies_atomic_publish_and_native_arm64() -> None:
     assert set(jobs["docker-merge-manifest"]["needs"]) == {
         "pre-release-gate",
         "docker-build",
-        "desktop-windows",
-        "desktop-macos",
     }
     assert set(jobs["publish-release"]["needs"]) == {
         "pre-release-gate",
         "docker-merge-manifest",
-        "desktop-windows",
-        "desktop-macos",
     }
     pre_outputs = jobs["pre-release-gate"]["outputs"]
     assert "ghcr_repo" in pre_outputs

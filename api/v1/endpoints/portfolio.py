@@ -18,6 +18,8 @@ from api.v1.schemas.portfolio import (
     PortfolioAccountItem,
     PortfolioAccountListResponse,
     PortfolioAccountUpdateRequest,
+    PortfolioAvailableCashUpsertRequest,
+    PortfolioAvailableCashUpsertResponse,
     PortfolioCashLedgerListResponse,
     PortfolioCashLedgerCreateRequest,
     PortfolioCorporateActionListResponse,
@@ -30,10 +32,23 @@ from api.v1.schemas.portfolio import (
     PortfolioImportParseResponse,
     PortfolioImportTradeItem,
     PortfolioPositionAnalysisRequest,
+    PortfolioPositionBatchUpsertRequest,
+    PortfolioPositionBatchUpsertResponse,
+    PortfolioPositionUpsertRequest,
+    PortfolioPositionUpsertResponse,
     PortfolioRiskResponse,
+    PortfolioScreenshotClearedItem,
+    PortfolioScreenshotHoldingItem,
+    PortfolioScreenshotParseResponse,
     PortfolioSnapshotResponse,
     PortfolioTradeListResponse,
     PortfolioTradeCreateRequest,
+)
+from src.services.image_stock_extractor import ALLOWED_MIME, MAX_SIZE_BYTES
+from src.services.portfolio_image_extractor import (
+    extract_available_cash_from_text,
+    extract_cleared_holdings_from_text,
+    extract_portfolio_holdings_from_image,
 )
 from src.services.task_queue import get_task_queue
 from src.services.portfolio_import_service import PortfolioImportService
@@ -442,6 +457,164 @@ def get_snapshot(
 
 
 @router.post(
+    "/positions",
+    response_model=PortfolioPositionUpsertResponse,
+    responses={400: {"model": ErrorResponse}, 409: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
+    summary="Create or overwrite a portfolio holding",
+)
+def upsert_position(request: PortfolioPositionUpsertRequest) -> PortfolioPositionUpsertResponse:
+    service = PortfolioService()
+    try:
+        data = service.upsert_position(
+            symbol=request.symbol,
+            quantity=request.quantity,
+            avg_cost=request.avg_cost,
+            currency=request.currency,
+            market=request.market,
+            account_id=request.account_id,
+        )
+        return PortfolioPositionUpsertResponse(**data)
+    except PortfolioBusyError as exc:
+        raise _conflict_error(error="portfolio_busy", message=str(exc))
+    except ValueError as exc:
+        raise _bad_request(exc)
+    except Exception as exc:
+        raise _internal_error("Upsert portfolio position failed", exc)
+
+
+@router.post(
+    "/positions/batch",
+    response_model=PortfolioPositionBatchUpsertResponse,
+    responses={400: {"model": ErrorResponse}, 409: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
+    summary="Batch create or overwrite portfolio holdings",
+)
+def upsert_positions_batch(
+    request: PortfolioPositionBatchUpsertRequest,
+) -> PortfolioPositionBatchUpsertResponse:
+    service = PortfolioService()
+    try:
+        data = service.upsert_positions_batch(
+            items=[item.model_dump() for item in request.items],
+            available_cash=request.available_cash,
+            available_cash_currency=request.available_cash_currency,
+            delete_symbols=request.delete_symbols,
+            account_id=request.account_id,
+        )
+        return PortfolioPositionBatchUpsertResponse(**data)
+    except PortfolioBusyError as exc:
+        raise _conflict_error(error="portfolio_busy", message=str(exc))
+    except ValueError as exc:
+        raise _bad_request(exc)
+    except Exception as exc:
+        raise _internal_error("Batch upsert portfolio positions failed", exc)
+
+
+@router.put(
+    "/cash",
+    response_model=PortfolioAvailableCashUpsertResponse,
+    responses={400: {"model": ErrorResponse}, 409: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
+    summary="Set or overwrite portfolio available cash balance",
+)
+def upsert_available_cash(
+    request: PortfolioAvailableCashUpsertRequest,
+) -> PortfolioAvailableCashUpsertResponse:
+    service = PortfolioService()
+    try:
+        data = service.upsert_available_cash(
+            amount=request.amount,
+            currency=request.currency,
+            account_id=request.account_id,
+        )
+        return PortfolioAvailableCashUpsertResponse(**data)
+    except PortfolioBusyError as exc:
+        raise _conflict_error(error="portfolio_busy", message=str(exc))
+    except ValueError as exc:
+        raise _bad_request(exc)
+    except Exception as exc:
+        raise _internal_error("Upsert portfolio available cash failed", exc)
+
+
+@router.delete(
+    "/positions/{symbol}",
+    response_model=PortfolioDeleteResponse,
+    responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
+    summary="Delete a portfolio holding by symbol",
+)
+def delete_position(
+    symbol: str,
+    account_id: Optional[int] = Query(None, description="Optional account id; defaults to all active accounts"),
+) -> PortfolioDeleteResponse:
+    service = PortfolioService()
+    try:
+        deleted = service.delete_position(symbol=symbol, account_id=account_id)
+        if deleted <= 0:
+            raise api_error(404, "not_found", f"Position not found: {symbol}")
+        return PortfolioDeleteResponse(deleted=deleted)
+    except PortfolioBusyError as exc:
+        raise _conflict_error(error="portfolio_busy", message=str(exc))
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise _bad_request(exc)
+    except Exception as exc:
+        raise _internal_error("Delete portfolio position failed", exc)
+
+
+@router.post(
+    "/imports/screenshot/parse",
+    response_model=PortfolioScreenshotParseResponse,
+    responses={400: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
+    summary="Extract portfolio holdings from a brokerage screenshot using Vision LLM",
+)
+def parse_screenshot_import(
+    file: Optional[UploadFile] = File(None, description="Portfolio screenshot image file"),
+    include_raw: bool = Query(False, description="Include raw Vision LLM text in response"),
+) -> PortfolioScreenshotParseResponse:
+    if not file or not file.filename:
+        raise api_error(400, "bad_request", "未提供图片文件，请选择持仓截图后重试")
+
+    content_type = (file.content_type or "").split(";")[0].strip().lower()
+    if content_type not in ALLOWED_MIME:
+        allowed_str = ", ".join(sorted(ALLOWED_MIME))
+        raise api_error(
+            400,
+            "unsupported_type",
+            f"不支持的图片类型: {content_type}。允许: {allowed_str}",
+        )
+
+    try:
+        content = file.file.read(MAX_SIZE_BYTES)
+        if file.file.read(1):
+            raise api_error(
+                400,
+                "file_too_large",
+                f"图片超过 {MAX_SIZE_BYTES // (1024 * 1024)}MB 限制",
+            )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("Failed to read uploaded portfolio screenshot: %s", exc)
+        raise api_error(400, "read_failed", "读取上传图片失败")
+
+    try:
+        items, warnings, raw_text = extract_portfolio_holdings_from_image(content, content_type)
+        available_cash, available_cash_currency = extract_available_cash_from_text(raw_text or "")
+        cleared_items = extract_cleared_holdings_from_text(raw_text or "")
+        return PortfolioScreenshotParseResponse(
+            items=[PortfolioScreenshotHoldingItem(**item) for item in items],
+            cleared_items=[PortfolioScreenshotClearedItem(**item) for item in cleared_items],
+            available_cash=available_cash,
+            available_cash_currency=available_cash_currency,
+            warnings=warnings,
+            raw_text=raw_text if include_raw else None,
+        )
+    except ValueError as exc:
+        raise _bad_request(exc)
+    except Exception as exc:
+        raise _internal_error("Parse portfolio screenshot failed", exc)
+
+
+@router.post(
     "/positions/{symbol}/analysis",
     status_code=202,
     response_model=TaskAccepted,
@@ -460,6 +633,7 @@ def analyze_position(symbol: str, request: PortfolioPositionAnalysisRequest) -> 
         raise _internal_error("Resolve portfolio position failed", exc)
 
     queue = get_task_queue()
+    normalized_skills = [s.strip() for s in (request.skills or []) if isinstance(s, str) and s.strip()] or None
     accepted, duplicates = queue.submit_tasks_batch(
         [context["symbol"]],
         stock_name=None,
@@ -471,6 +645,7 @@ def analyze_position(symbol: str, request: PortfolioPositionAnalysisRequest) -> 
         analysis_phase=request.analysis_phase,
         force_refresh=bool(request.force),
         notify=True,
+        skills=normalized_skills,
     )
     if duplicates:
         dup = duplicates[0]

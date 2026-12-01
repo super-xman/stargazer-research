@@ -4,18 +4,24 @@ Agent API endpoints.
 """
 
 import asyncio
+from concurrent.futures import CancelledError as FutureCancelledError
 import json
 import logging
+import time
 import uuid
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from api.deps import get_agent_chat_session_service
 from api.v1.schemas.system_config import AgentBackendStatusResponse
 from src.config import get_config
+from src.core.stock_execution_context import (
+    StockCancellationToken,
+    set_current_stock_cancellation,
+)
 from src.services.agent_chat_session_service import AgentChatSessionService
 from src.services.agent_model_service import list_agent_model_deployments
 from src.storage import ChatSessionStateConflict
@@ -27,6 +33,8 @@ TOOL_DISPLAY_NAMES: Dict[str, str] = {
     "get_chip_distribution":      "分析筹码分布",
     "get_analysis_context":       "获取分析上下文",
     "get_stock_info":             "获取股票基本面",
+    "get_portfolio_snapshot":     "获取持仓与风控快照",
+    "get_capital_flow":           "获取资金流向",
     "search_stock_news":          "搜索股票新闻",
     "search_comprehensive_intel": "搜索综合情报",
     "analyze_trend":              "分析技术趋势",
@@ -534,6 +542,7 @@ async def agent_research(request: ResearchRequest):
 async def agent_chat_stream(
     request: ChatRequest,
     session_service: AgentChatSessionService = Depends(get_agent_chat_session_service),
+    http_request: Request = None,
 ):
     """
     Chat with the AI Agent, streaming progress via SSE.
@@ -557,8 +566,11 @@ async def agent_chat_stream(
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue = asyncio.Queue()
     request_id = request.request_id or str(uuid.uuid4())
+    cancel_token = StockCancellationToken()
 
     def progress_callback(event: dict):
+        if cancel_token.is_cancelled():
+            return
         # Enrich tool events with display names
         if event.get("type") in ("tool_start", "tool_done"):
             tool = event.get("tool", "")
@@ -566,8 +578,12 @@ async def agent_chat_stream(
         asyncio.run_coroutine_threadsafe(queue.put(event), loop)
 
     def run_sync(executor, turn):
+        prev_token = set_current_stock_cancellation(cancel_token)
         try:
             result = executor.execute_turn(turn, progress_callback=progress_callback)
+            if cancel_token.is_cancelled():
+                logger.info("Agent stream cancelled before completion for session %s", session_id)
+                return
             event = {
                 "type": "done",
                 "success": result.success,
@@ -582,7 +598,12 @@ async def agent_chat_stream(
                 "request_id": request_id,
             })
             asyncio.run_coroutine_threadsafe(queue.put(event), loop)
+        except (FutureCancelledError, asyncio.CancelledError):
+            logger.info("Agent stream cancelled by client for session %s", session_id)
         except Exception as exc:
+            if cancel_token.is_cancelled():
+                logger.info("Agent stream cancelled during error path for session %s", session_id)
+                return
             logger.error("Agent stream error: %s", exc)
             event = {
                 "type": "error",
@@ -593,9 +614,12 @@ async def agent_chat_stream(
                 "session_id": session_id,
             }
             asyncio.run_coroutine_threadsafe(queue.put(event), loop)
+        finally:
+            set_current_stock_cancellation(prev_token)
 
     async def event_generator():
         fut = None
+        completed_cleanly = False
         try:
             try:
                 executor, turn, accepted, clarification = await asyncio.to_thread(
@@ -614,6 +638,7 @@ async def agent_chat_stream(
                     "session_id": session_id,
                 }
                 yield "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
+                completed_cleanly = True
                 return
 
             accepted_event = {
@@ -633,19 +658,33 @@ async def agent_chat_stream(
                          "error": None, "total_steps": 0, "session_id": session_id,
                          "backend": backend_id, "request_id": request_id, "error_code": None}
                 yield "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
+                completed_cleanly = True
                 return
             fut = loop.run_in_executor(None, run_sync, executor, turn)
+            deadline = time.monotonic() + 300.0
             while True:
-                try:
-                    event = await asyncio.wait_for(queue.get(), timeout=300.0)
-                except asyncio.TimeoutError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    cancel_token.cancel()
                     event = {"type": "error", "message": "分析超时"}
                     yield "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
+                    completed_cleanly = True
                     break
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=min(1.0, remaining))
+                except asyncio.TimeoutError:
+                    if http_request is not None and await http_request.is_disconnected():
+                        logger.info("Agent stream client disconnected for session %s", session_id)
+                        cancel_token.cancel()
+                        break
+                    continue
                 yield "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
                 if event.get("type") in ("done", "error"):
+                    completed_cleanly = True
                     break
         finally:
+            if not completed_cleanly:
+                cancel_token.cancel()
             try:
                 if fut is not None:
                     await asyncio.wait_for(fut, timeout=5.0)

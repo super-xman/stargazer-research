@@ -12,6 +12,7 @@ A股自选股智能分析系统 - 核心分析流水线
 """
 
 import logging
+import copy
 import inspect
 import threading
 import time
@@ -406,6 +407,149 @@ class StockAnalysisPipeline:
     2. 协调数据获取、存储、搜索、分析、通知等模块
     3. 实现并发控制和异常处理
     """
+
+    # Process-wide short-TTL single-flight cache shared across concurrent tasks
+    # (e.g. 4-perspective consultation on the same stock) when using a real
+    # DataFetcherManager instance. Avoids duplicate HTTP calls & repeated failed
+    # source retries while keeping unit-test MagicMock fetchers isolated.
+    _SHARED_DATA_CACHE_LOCK = threading.Lock()
+    _SHARED_DATA_CACHE: Dict[Tuple[str, str], Tuple[float, Any]] = {}
+    _SHARED_DATA_INFLIGHT_LOCKS: Dict[Tuple[str, str], threading.Lock] = {}
+    _SHARED_QUOTE_TTL_SECONDS = 60.0
+    _SHARED_CHIP_TTL_SECONDS = 60.0
+    _SHARED_CHIP_FAILURE_TTL_SECONDS = 45.0
+    _SHARED_FUNDAMENTAL_TTL_SECONDS = 120.0
+    _SHARED_SECTOR_RANKINGS_TTL_SECONDS = 120.0
+    _SHARED_CACHE_MAX_ENTRIES = 256
+
+    @classmethod
+    def clear_shared_data_cache(cls) -> None:
+        """Clear process-wide short-TTL shared pipeline data cache."""
+        with cls._SHARED_DATA_CACHE_LOCK:
+            cls._SHARED_DATA_CACHE.clear()
+            cls._SHARED_DATA_INFLIGHT_LOCKS.clear()
+
+    def _can_use_shared_data_cache(self) -> bool:
+        """Only engage cross-pipeline sharing for real DataFetcherManager instances."""
+        return type(self.fetcher_manager) is DataFetcherManager
+
+    def _get_or_fetch_shared_data(
+        self,
+        kind: str,
+        key: str,
+        fetcher: Callable[[], Any],
+        *,
+        ttl_seconds: float,
+        negative_ttl_seconds: float = 0.0,
+    ) -> Any:
+        """Fetch with single-flight coalescing and short-TTL cross-task sharing."""
+        if not self._can_use_shared_data_cache():
+            return fetcher()
+
+        cache_key = (kind, key)
+        now = time.monotonic()
+        with self._SHARED_DATA_CACHE_LOCK:
+            cached = self._SHARED_DATA_CACHE.get(cache_key)
+            if cached is not None and now < cached[0]:
+                return cached[1]
+            key_lock = self._SHARED_DATA_INFLIGHT_LOCKS.setdefault(cache_key, threading.Lock())
+
+        with key_lock:
+            now = time.monotonic()
+            with self._SHARED_DATA_CACHE_LOCK:
+                cached = self._SHARED_DATA_CACHE.get(cache_key)
+                if cached is not None and now < cached[0]:
+                    return cached[1]
+
+            value = fetcher()
+            expires_in = ttl_seconds if value is not None else negative_ttl_seconds
+            if expires_in > 0:
+                with self._SHARED_DATA_CACHE_LOCK:
+                    if len(self._SHARED_DATA_CACHE) >= self._SHARED_CACHE_MAX_ENTRIES:
+                        expired_keys = [
+                            k for k, (exp, _val) in self._SHARED_DATA_CACHE.items() if exp <= now
+                        ]
+                        for k in expired_keys:
+                            self._SHARED_DATA_CACHE.pop(k, None)
+                        if len(self._SHARED_DATA_CACHE) >= self._SHARED_CACHE_MAX_ENTRIES:
+                            oldest_key = min(
+                                self._SHARED_DATA_CACHE.items(),
+                                key=lambda item: item[1][0],
+                            )[0]
+                            self._SHARED_DATA_CACHE.pop(oldest_key, None)
+                    self._SHARED_DATA_CACHE[cache_key] = (time.monotonic() + expires_in, value)
+            return value
+
+    def _collect_strategy_supplemental_context(
+        self,
+        *,
+        code: str,
+        market: str,
+        is_index: bool,
+        report_language: str,
+    ) -> Optional[str]:
+        """Prefetch strategy-specific supplemental context (e.g. sector rankings) for single-shot mode."""
+        if is_index or market != "cn":
+            return None
+        required_tools: set[str] = set()
+        try:
+            from src.agent.factory import resolve_skill_prompt_state
+
+            prompt_state = resolve_skill_prompt_state(
+                self.config,
+                skills=self.analysis_skills,
+            )
+            skill_manager = getattr(prompt_state, "skill_manager", None)
+            if skill_manager is not None and hasattr(skill_manager, "get_required_tools"):
+                required_tools = set(skill_manager.get_required_tools() or [])
+        except Exception as exc:
+            logger.debug("[%s] Failed to resolve strategy required tools (fail-open): %s", code, exc)
+            return None
+
+        if "get_sector_rankings" not in required_tools:
+            return None
+
+        try:
+            rankings = self._get_or_fetch_shared_data(
+                "sector_rankings",
+                market,
+                lambda: self.fetcher_manager.get_sector_rankings(5),
+                ttl_seconds=self._SHARED_SECTOR_RANKINGS_TTL_SECONDS,
+                negative_ttl_seconds=30.0,
+            )
+        except Exception as exc:
+            logger.debug("[%s] Strategy supplemental sector rankings fetch failed: %s", code, exc)
+            return None
+
+        if not rankings or not isinstance(rankings, tuple) or len(rankings) != 2:
+            return None
+        top_sectors, bottom_sectors = rankings
+        if not top_sectors and not bottom_sectors:
+            return None
+
+        english = normalize_report_language(report_language) in ("en", "ko")
+        lines: List[str] = []
+        if top_sectors:
+            top_text = ", ".join(
+                f"{item.get('name', '')}({float(item.get('change_pct', 0.0)):+.2f}%)"
+                for item in top_sectors[:5]
+                if isinstance(item, dict) and item.get("name")
+            )
+            if top_text:
+                lines.append(
+                    f"- Top Leading Sectors: {top_text}" if english else f"- 今日领涨行业板块：{top_text}"
+                )
+        if bottom_sectors:
+            bottom_text = ", ".join(
+                f"{item.get('name', '')}({float(item.get('change_pct', 0.0)):+.2f}%)"
+                for item in bottom_sectors[:5]
+                if isinstance(item, dict) and item.get("name")
+            )
+            if bottom_text:
+                lines.append(
+                    f"- Top Lagging Sectors: {bottom_text}" if english else f"- 今日领跌行业板块：{bottom_text}"
+                )
+        return "\n".join(lines) if lines else None
     
     def __init__(
         self,
@@ -484,6 +628,7 @@ class StockAnalysisPipeline:
                 searxng_base_urls=self.config.searxng_base_urls,
                 searxng_public_instances_enabled=self.config.searxng_public_instances_enabled,
                 searxng_timeout_seconds=getattr(self.config, "searxng_timeout_seconds", None),
+                free_news_search_enabled=getattr(self.config, "free_news_search_enabled", False),
                 news_max_age_days=self.config.news_max_age_days,
                 news_strategy_profile=getattr(self.config, "news_strategy_profile", "short"),
             )
@@ -702,7 +847,12 @@ class StockAnalysisPipeline:
             realtime_quote = None
             try:
                 if self.config.enable_realtime_quote:
-                    realtime_quote = self.fetcher_manager.get_realtime_quote(code, log_final_failure=False)
+                    realtime_quote = self._get_or_fetch_shared_data(
+                        "realtime_quote",
+                        code,
+                        lambda: self.fetcher_manager.get_realtime_quote(code, log_final_failure=False),
+                        ttl_seconds=self._SHARED_QUOTE_TTL_SECONDS,
+                    )
                     if realtime_quote:
                         # 股票使用实时行情名称；指数保持注册表中文名为权威显示名。
                         if realtime_quote.name and not is_index:
@@ -740,14 +890,20 @@ class StockAnalysisPipeline:
 
             if _is_current_stock_cancelled():
                 return None
-            # Step 2: 获取筹码分布 - 使用统一入口，带熔断保护
+            # Step 2: 获取筹码分布 - 使用统一入口，带熔断保护与短时共享/失败缓存
             # 指数目标跳过筹码分布（INDEX_SKIP_MODULES 能力矩阵）
             chip_data = None
             if is_index and "chip_distribution" in INDEX_SKIP_MODULES:
                 logger.debug(f"{log_stock_name}({code}) skipping chip distribution for index target")
             else:
                 try:
-                    chip_data = self.fetcher_manager.get_chip_distribution(code)
+                    chip_data = self._get_or_fetch_shared_data(
+                        "chip_distribution",
+                        code,
+                        lambda: self.fetcher_manager.get_chip_distribution(code),
+                        ttl_seconds=self._SHARED_CHIP_TTL_SECONDS,
+                        negative_ttl_seconds=self._SHARED_CHIP_FAILURE_TTL_SECONDS,
+                    )
                     if chip_data:
                         logger.info(
                             f"{log_stock_name}({code}) chip distribution: profit_ratio={chip_data.profit_ratio:.1%}, "
@@ -758,22 +914,12 @@ class StockAnalysisPipeline:
                 except Exception as e:
                     logger.warning(f"{log_stock_name}({code}) failed to fetch chip distribution: {e}")
 
-            # If agent mode is explicitly enabled, or specific agent skills are configured, use the Agent analysis pipeline.
-            # NOTE: use config.agent_mode (explicit opt-in) instead of
-            # config.is_agent_available() so that users who only configured an
-            # API Key for the traditional analysis path are not silently
-            # switched to Agent mode (which is slower and more expensive).
-            use_agent = getattr(self.config, 'agent_mode', False)
-            if not use_agent:
-                if self.analysis_skills:
-                    use_agent = True
-                    logger.info(f"{log_stock_name}({code}) Auto-enabled agent mode due to request skills: {self.analysis_skills}")
-            if not use_agent:
-                # Auto-enable agent mode when specific skills are configured (e.g., scheduled task with strategy)
-                configured_skills = getattr(self.config, 'agent_skills', [])
-                if configured_skills and configured_skills != ['all']:
-                    use_agent = True
-                    logger.info(f"{log_stock_name}({code}) Auto-enabled agent mode due to configured skills: {configured_skills}")
+            # Respect explicit AGENT_MODE opt-in:
+            # - When AGENT_MODE=false (default), both general and strategy-specific
+            #   requests run through the fast single-shot Pipeline path with full
+            #   strategy prompt injection and supplemental context prefetching.
+            # - When AGENT_MODE=true, run the full multi-step ReAct Agent loop.
+            use_agent = bool(getattr(self.config, 'agent_mode', False))
 
             self._emit_progress(32, f"{stock_name}：正在聚合基本面与趋势数据")
             if _is_current_stock_cancelled():
@@ -799,14 +945,24 @@ class StockAnalysisPipeline:
                 )
             else:
                 try:
-                    fundamental_context = self.fetcher_manager.get_fundamental_context(
+                    shared_fundamental = self._get_or_fetch_shared_data(
+                        "fundamental_context",
                         code,
-                        realtime_quote=realtime_quote,
-                        budget_seconds=getattr(
-                            self.config,
-                            'fundamental_stage_timeout_seconds',
-                            FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT,
+                        lambda: self.fetcher_manager.get_fundamental_context(
+                            code,
+                            realtime_quote=realtime_quote,
+                            budget_seconds=getattr(
+                                self.config,
+                                'fundamental_stage_timeout_seconds',
+                                FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT,
+                            ),
                         ),
+                        ttl_seconds=self._SHARED_FUNDAMENTAL_TTL_SECONDS,
+                    )
+                    fundamental_context = (
+                        copy.deepcopy(shared_fundamental)
+                        if isinstance(shared_fundamental, dict)
+                        else shared_fundamental
                     )
                 except Exception as e:
                     logger.warning(f"{log_stock_name}({code}) fundamental aggregation failed: {e}")
@@ -1031,6 +1187,14 @@ class StockAnalysisPipeline:
                 enhanced_context["portfolio_context"] = dict(portfolio_context)
             if isinstance(market_structure_context, dict):
                 enhanced_context["market_structure_context"] = market_structure_context
+            strategy_supplemental = self._collect_strategy_supplemental_context(
+                code=code,
+                market=market,
+                is_index=is_index,
+                report_language=report_language,
+            )
+            if strategy_supplemental:
+                enhanced_context["strategy_supplemental_context"] = strategy_supplemental
             
             # Step 7: 调用 AI 分析（传入增强的上下文和新闻）
             (
@@ -1537,7 +1701,13 @@ class StockAnalysisPipeline:
 
         boards: List[Dict[str, Any]] = []
         try:
-            raw_boards = self.fetcher_manager.get_belong_boards(code)
+            raw_boards = self._get_or_fetch_shared_data(
+                "belong_boards",
+                code,
+                lambda: self.fetcher_manager.get_belong_boards(code),
+                ttl_seconds=self._SHARED_FUNDAMENTAL_TTL_SECONDS,
+                negative_ttl_seconds=30.0,
+            )
             if isinstance(raw_boards, list):
                 boards = raw_boards
         except Exception as e:
@@ -1872,6 +2042,19 @@ class StockAnalysisPipeline:
             )
             if analysis_context_pack_summary:
                 initial_context["analysis_context_pack_summary"] = analysis_context_pack_summary
+            if isinstance(analysis_context, dict) and not analysis_context.get("data_missing"):
+                daily_summary: Dict[str, Any] = {}
+                if analysis_context.get("date"):
+                    daily_summary["date"] = analysis_context["date"]
+                if isinstance(analysis_context.get("today"), dict) and analysis_context["today"]:
+                    daily_summary["today"] = analysis_context["today"]
+                if isinstance(analysis_context.get("yesterday"), dict) and analysis_context["yesterday"]:
+                    daily_summary["yesterday"] = analysis_context["yesterday"]
+                recent_bars = analysis_context.get("recent_bars") or analysis_context.get("history")
+                if isinstance(recent_bars, list) and recent_bars:
+                    daily_summary["recent_bars"] = recent_bars[-10:]
+                if daily_summary:
+                    initial_context["daily_history"] = daily_summary
 
             # 运行 Agent
             if report_language in ("en", "ko"):
@@ -1891,7 +2074,56 @@ class StockAnalysisPipeline:
                     model=getattr(self.config, "agent_litellm_model", None),
                     call_type="agent_analysis",
                 )
-                agent_result = executor.run(message, context=initial_context)
+
+                _tool_labels = {
+                    "get_daily_history": "历史日线数据",
+                    "get_realtime_quote": "实时行情",
+                    "analyze_trend": "技术趋势指标",
+                    "get_chip_distribution": "筹码分布",
+                    "search_stock_news": "新闻舆情",
+                    "get_capital_flow": "主力资金流向",
+                    "get_stock_info": "基本面与财报",
+                    "get_market_indices": "大盘指数环境",
+                }
+                _last_agent_pct = 58
+
+                def _on_agent_progress(event: Dict[str, Any]) -> None:
+                    nonlocal _last_agent_pct
+                    if not isinstance(event, dict):
+                        return
+                    ev_type = str(event.get("type") or "")
+                    step_num = int(event.get("step") or 1)
+                    if ev_type == "thinking":
+                        next_pct = max(_last_agent_pct, min(88, 60 + (step_num - 1) * 5))
+                        _last_agent_pct = next_pct
+                        self._emit_progress(
+                            next_pct,
+                            f"{stock_name}：Agent 第 {step_num} 步推理中...",
+                        )
+                    elif ev_type == "tool_start":
+                        tool_name = str(event.get("tool") or "")
+                        tool_label = _tool_labels.get(tool_name, tool_name or "数据工具")
+                        next_pct = max(_last_agent_pct, min(90, 62 + (step_num - 1) * 5))
+                        _last_agent_pct = next_pct
+                        self._emit_progress(
+                            next_pct,
+                            f"{stock_name}：Agent 第 {step_num} 步 · 获取{tool_label}",
+                        )
+                    elif ev_type == "generating":
+                        _last_agent_pct = max(_last_agent_pct, 92)
+                        self._emit_progress(
+                            _last_agent_pct,
+                            f"{stock_name}：正在汇总策略点位与生成最终研报...",
+                        )
+
+                try:
+                    agent_result = executor.run(
+                        message,
+                        context=initial_context,
+                        progress_callback=_on_agent_progress,
+                    )
+                except TypeError:
+                    agent_result = executor.run(message, context=initial_context)
             except Exception as exc:
                 record_llm_run(
                     success=False,
@@ -2119,9 +2351,13 @@ class StockAnalysisPipeline:
 
             resolved_stock_name = result.name if result and result.name else stock_name
 
-            # 保存新闻情报到数据库（Agent 工具结果仅用于 LLM 上下文，未持久化，Fixes #396）
-            # 使用 search_stock_news（与 Agent 工具调用逻辑一致），仅 1 次 API 调用，无额外延迟
-            if self.search_service is not None and self.search_service.is_available:
+            # 保存新闻情报到数据库（仅在 Agent 本轮未成功检索新闻时补查，避免重复请求）
+            agent_already_fetched_news = news_evidence is not None and news_evidence.total > 0
+            if (
+                self.search_service is not None
+                and self.search_service.is_available
+                and not agent_already_fetched_news
+            ):
                 try:
                     if _is_current_stock_cancelled():
                         return None

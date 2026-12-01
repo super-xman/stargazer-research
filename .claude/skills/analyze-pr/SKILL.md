@@ -1,6 +1,6 @@
 ---
 name: analyze-pr
-description: 审查 daily_stock_analysis 仓库的 GitHub PR，基于完整 diff 输出前因后果、函数级改动、改前改后行为、14 维影响面清单（环境变量/配置/API/Web/桌面/报告/通知等）、描述与实现差异、问题清单与合入判定。用户给出 PR 号或链接并要求分析、审查、评估能否合入时使用。
+description: 审查 daily_stock_analysis 仓库的 GitHub PR，基于完整 diff 输出前因后果、函数级改动、改前改后行为、14 维影响面清单（环境变量/配置/API/Web/跨端/报告/通知等）、描述与实现差异、问题清单与合入判定。用户给出 PR 号或链接并要求分析、审查、评估能否合入时使用。
 ---
 
 # Analyze PR
@@ -37,7 +37,7 @@ description: 审查 daily_stock_analysis 仓库的 GitHub PR，基于完整 diff
    - `Web 设置页`：`settingsHelp.ts`、`components/settings/**`、`systemConfigI18n.ts`
    - `Web UI`：`apps/dsa-web/src/{pages,components}/**`（非测试）
    - `API / Schema`：`api/**`、`src/schemas/**` 及前端 `src/api/**`、`src/types/**` 消费方
-   - `Desktop`：`apps/dsa-desktop/**`、`scripts/build-*`、`scripts/run-desktop.ps1`
+   - `跨端客户端 (NSH)`：`apps/dsa-nsh/**`
    - `报告结构 / 渲染`：`src/reports/**`、报告模板、Markdown/图表渲染组件
    - `通知`：`src/notification*.py`、`src/notification_sender/**`、`bot/**`
    - `Prompt / LLM`：`src/llm/**`、`src/agent/**`、prompt 常量、`EXTRACT_PROMPT`
@@ -47,7 +47,7 @@ description: 审查 daily_stock_analysis 仓库的 GitHub PR，基于完整 diff
    - `依赖`：`requirements*.txt`、`apps/*/package.json`
    - `CI / Docker / 发布`：`.github/**`、`docker/**`、`scripts/**`
    - `文档`：`docs/**`、`docs/CHANGELOG.md`、`README.md`、中英对照文档
-4. **因果链与同语义排查**：核实问题现象 → 触发条件 → 根因（`path:line`）；对被改函数/配置键/字段做 `git grep`，查清 CLI / API / Bot / Web / Desktop / Scheduler 中未覆盖的同类入口。
+4. **因果链与同语义排查**：核实问题现象 → 触发条件 → 根因（`path:line`）；对被改函数/配置键/字段做 `git grep`，查清 CLI / API / Bot / Web / Android / Scheduler 中未覆盖的同类入口。
 5. **必要性与减法评估（产品取舍建议，非硬阻断）+ 声明 vs 事实 & 测试质量**：
    - 对照 `AGENTS.md` §0 评估改动是否聚焦核心痛点，还是在叠加低频开关、平行入口或重复模板；若存在明显冗余，在建议项中提示维护者可瘦身或关闭，但**不单凭主观范围直接判为合入阻断**，以免误伤正常的 Bug 修复与低耦合实用改进。
    - 对照 PR 描述与实际 diff（标出声明未兑现 / 未声明改动）；检查测试是否打到真实风险层（而非把被改模块 mock 掉）以及是否覆盖行内 review 提出的反例。
@@ -72,7 +72,7 @@ description: 审查 daily_stock_analysis 仓库的 GitHub PR，基于完整 diff
 ## 3. 影响面（14 维核查，仅展开命中项）
 - **命中维度**：逐项写出具体内容与证据；若命中以下三类须附对应明细：
   - **配置 / 环境变量**：键名 | 增/改/删 | 默认值 | 不配置时行为 | `.env.example` / docs / Web 设置页 / Actions 是否同步
-  - **API / Schema / CLI**：接口或参数变化 | Web / Desktop 消费方是否同步
+  - **API / Schema / CLI**：接口或参数变化 | Web / Android 消费方是否同步
   - **UI / 报告 / 通知可视变化**：受影响页面或渠道 | 截图或替代可视证据状态（已核对当前 Head 画面 / 仅有链接未看 / 缺失）
 - **未命中维度**：其余 N 维均未命中（依据：<diff 路径范围与关键字检索为空>）。
 

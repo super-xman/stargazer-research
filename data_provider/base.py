@@ -2595,9 +2595,19 @@ class DataFetcherManager:
                 source_map = {
                     "futu": ("FutuFetcher", {}),
                     "longbridge": ("LongbridgeFetcher", {}),
+                    "tencent": ("TencentFetcher", {}),
                     "akshare": ("AkshareFetcher", {"source": "hk"}),
                     "yfinance": ("YfinanceFetcher", {}),
                 }
+                # Prefer fast single-stock Tencent quote ahead of full-market AkShare
+                # HK spot pagination (~100s) when TencentFetcher is registered and
+                # caller did not explicitly order tencent elsewhere.
+                has_tencent_fetcher = any(
+                    getattr(f, "name", None) == "TencentFetcher" for f in self._fetchers
+                )
+                if has_tencent_fetcher and "tencent" not in hk_priority and "akshare" in hk_priority:
+                    ak_idx = hk_priority.index("akshare")
+                    hk_priority = [*hk_priority[:ak_idx], "tencent", *hk_priority[ak_idx:]]
                 primary_quote = None
                 primary_token = None
                 primary_src_index = -1
@@ -2645,6 +2655,11 @@ class DataFetcherManager:
                         if not self._quote_needs_supplement(primary_quote):
                             break
                         fetcher_name, fetcher_kw = mapped
+                        # Avoid triggering slow full-market AkShare HK spot pagination
+                        # solely to supplement optional valuation fields after a fast
+                        # single-stock Tencent quote already succeeded.
+                        if primary_token == "tencent" and fetcher_name == "AkshareFetcher":
+                            continue
                         self._supplement_quote(stock_code, primary_quote, fetcher_name, **fetcher_kw, **target_kwargs)
                     return self._enrich_realtime_quote(
                         primary_quote,

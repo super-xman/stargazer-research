@@ -104,6 +104,45 @@ class PortfolioRepository:
             select(PortfolioAccount).where(and_(*conditions)).limit(1)
         ).scalar_one_or_none()
 
+    def get_first_active_account_in_session(self, *, session: Any) -> Optional[PortfolioAccount]:
+        return session.execute(
+            select(PortfolioAccount)
+            .where(PortfolioAccount.is_active.is_(True))
+            .order_by(PortfolioAccount.id.asc())
+            .limit(1)
+        ).scalar_one_or_none()
+
+    def list_active_account_ids_in_session(self, *, session: Any) -> List[int]:
+        rows = session.execute(
+            select(PortfolioAccount.id)
+            .where(PortfolioAccount.is_active.is_(True))
+            .order_by(PortfolioAccount.id.asc())
+        ).scalars().all()
+        return [int(account_id) for account_id in rows]
+
+    def create_account_in_session(
+        self,
+        *,
+        session: Any,
+        name: str,
+        broker: Optional[str],
+        market: str,
+        base_currency: str,
+        owner_id: Optional[str] = None,
+    ) -> PortfolioAccount:
+        row = PortfolioAccount(
+            owner_id=owner_id,
+            name=name,
+            broker=broker,
+            market=market,
+            base_currency=base_currency,
+            is_active=True,
+        )
+        session.add(row)
+        session.flush()
+        session.refresh(row)
+        return row
+
     def update_account(self, account_id: int, fields: Dict[str, Any]) -> Optional[PortfolioAccount]:
         with self.db.get_session() as session:
             row = session.execute(
@@ -318,6 +357,7 @@ class PortfolioRepository:
         tax: float,
         note: Optional[str] = None,
         dedup_hash: Optional[str] = None,
+        invalidate_from_date: Optional[date] = None,
     ) -> PortfolioTrade:
         row = PortfolioTrade(
             account_id=account_id,
@@ -338,7 +378,7 @@ class PortfolioRepository:
         self._invalidate_account_cache_in_session(
             session=session,
             account_id=account_id,
-            from_date=trade_date,
+            from_date=invalidate_from_date or trade_date,
         )
         try:
             session.flush()
@@ -460,6 +500,105 @@ class PortfolioRepository:
         session.delete(row)
         session.flush()
         return True
+
+    def get_earliest_holding_snapshot_date_in_session(
+        self,
+        *,
+        session: Any,
+        account_id: int,
+        symbols: Iterable[str],
+    ) -> Optional[date]:
+        normalized_symbols = sorted({str(sym).strip().upper() for sym in symbols if str(sym or "").strip()})
+        if not normalized_symbols:
+            return None
+        return session.execute(
+            select(func.min(PortfolioTrade.trade_date)).where(
+                and_(
+                    PortfolioTrade.account_id == account_id,
+                    func.upper(PortfolioTrade.symbol).in_(normalized_symbols),
+                    PortfolioTrade.note == "holding_snapshot",
+                )
+            )
+        ).scalar_one_or_none()
+
+    def delete_symbol_events_in_session(
+        self,
+        *,
+        session: Any,
+        account_id: int,
+        symbols: Iterable[str],
+        invalidate_from_date: Optional[date] = None,
+    ) -> int:
+        normalized_symbols = sorted({str(sym).strip().upper() for sym in symbols if str(sym or "").strip()})
+        if not normalized_symbols:
+            return 0
+
+        trade_rows = session.execute(
+            select(PortfolioTrade).where(
+                and_(
+                    PortfolioTrade.account_id == account_id,
+                    func.upper(PortfolioTrade.symbol).in_(normalized_symbols),
+                )
+            )
+        ).scalars().all()
+        corp_rows = session.execute(
+            select(PortfolioCorporateAction).where(
+                and_(
+                    PortfolioCorporateAction.account_id == account_id,
+                    func.upper(PortfolioCorporateAction.symbol).in_(normalized_symbols),
+                )
+            )
+        ).scalars().all()
+
+        total_deleted = len(trade_rows) + len(corp_rows)
+        if total_deleted == 0:
+            return 0
+
+        dates = [row.trade_date for row in trade_rows if row.trade_date is not None]
+        dates.extend(row.effective_date for row in corp_rows if row.effective_date is not None)
+        from_date = invalidate_from_date or (min(dates) if dates else date.today())
+        self._invalidate_account_cache_in_session(
+            session=session,
+            account_id=account_id,
+            from_date=from_date,
+        )
+
+        for row in trade_rows:
+            session.delete(row)
+        for row in corp_rows:
+            session.delete(row)
+        session.flush()
+        return total_deleted
+
+    def delete_cash_snapshots_in_session(
+        self,
+        *,
+        session: Any,
+        account_id: int,
+        invalidate_from_date: Optional[date] = None,
+    ) -> int:
+        cash_rows = session.execute(
+            select(PortfolioCashLedger).where(
+                and_(
+                    PortfolioCashLedger.account_id == account_id,
+                    PortfolioCashLedger.note == "cash_snapshot",
+                )
+            )
+        ).scalars().all()
+        if not cash_rows:
+            return 0
+
+        dates = [row.event_date for row in cash_rows if row.event_date is not None]
+        from_date = invalidate_from_date or (min(dates) if dates else date.today())
+        self._invalidate_account_cache_in_session(
+            session=session,
+            account_id=account_id,
+            from_date=from_date,
+        )
+        for row in cash_rows:
+            session.delete(row)
+        session.flush()
+        return len(cash_rows)
 
     # ------------------------------------------------------------------
     # Event reads
@@ -825,6 +964,22 @@ class PortfolioRepository:
             # Keep only the latest N calendar days window for risk calculations.
             cutoff_ordinal = as_of.toordinal() - lookback_days
             return [row for row in rows if row.snapshot_date.toordinal() >= cutoff_ordinal]
+
+    def list_snapshot_mode_account_ids(
+        self,
+        *,
+        account_id: Optional[int] = None,
+    ) -> set[int]:
+        """Return account IDs that use simplified holding/cash snapshot overrides."""
+        with self.db.get_session() as session:
+            trade_q = select(PortfolioTrade.account_id).where(PortfolioTrade.note == "holding_snapshot").distinct()
+            cash_q = select(PortfolioCashLedger.account_id).where(PortfolioCashLedger.note == "cash_snapshot").distinct()
+            if account_id is not None:
+                trade_q = trade_q.where(PortfolioTrade.account_id == account_id)
+                cash_q = cash_q.where(PortfolioCashLedger.account_id == account_id)
+            trade_ids = {int(aid) for aid in session.execute(trade_q).scalars().all() if aid is not None}
+            cash_ids = {int(aid) for aid in session.execute(cash_q).scalars().all() if aid is not None}
+            return trade_ids | cash_ids
 
     def list_cached_position_identities(
         self,

@@ -151,12 +151,15 @@ class PortfolioCorporateActionListResponse(BaseModel):
 
 class PortfolioPositionItem(BaseModel):
     symbol: str
+    stock_name: Optional[str] = None
     market: str
     currency: str
     quantity: float
     avg_cost: float
     total_cost: float
     last_price: float
+    change_pct: Optional[float] = None
+    today_pnl_base: Optional[float] = None
     market_value_base: float
     unrealized_pnl_base: float
     unrealized_pnl_pct: Optional[float] = None
@@ -174,6 +177,95 @@ class PortfolioPositionAnalysisRequest(BaseModel):
     account_id: Optional[int] = Field(None, description="Optional account id; required when a symbol is held in multiple accounts")
     analysis_phase: Literal["auto", "premarket", "intraday", "postmarket"] = "auto"
     force: bool = Field(False, description="Force refresh analysis inputs without bypassing duplicate in-flight tasks")
+    skills: Optional[List[str]] = Field(None, description="Optional list of strategy/skill ids to activate for this analysis")
+
+
+class PortfolioPositionUpsertRequest(BaseModel):
+    symbol: str = Field(..., min_length=1, max_length=24)
+    quantity: float = Field(..., gt=0, allow_inf_nan=False)
+    avg_cost: float = Field(..., gt=0, allow_inf_nan=False)
+    currency: Optional[str] = Field(None, min_length=3, max_length=8)
+    market: Optional[Literal["cn", "hk", "us", "jp", "kr", "tw"]] = None
+    account_id: Optional[int] = Field(None, description="Optional account id; defaults to unified default portfolio")
+
+
+class PortfolioPositionUpsertResponse(BaseModel):
+    account_id: int
+    symbol: str
+    market: str
+    currency: str
+    quantity: float
+    avg_cost: float
+    overwritten: bool = False
+
+
+class PortfolioAvailableCashUpsertRequest(BaseModel):
+    amount: float = Field(..., ge=0, allow_inf_nan=False)
+    currency: Optional[str] = Field(None, min_length=3, max_length=8)
+    account_id: Optional[int] = Field(None, description="Optional account id; defaults to unified default portfolio")
+
+
+class PortfolioAvailableCashUpsertResponse(BaseModel):
+    account_id: int
+    amount: float
+    currency: str
+    overwritten: bool = False
+
+
+class PortfolioPositionBatchUpsertRequest(BaseModel):
+    items: List[PortfolioPositionUpsertRequest] = Field(default_factory=list)
+    available_cash: Optional[float] = Field(None, ge=0, allow_inf_nan=False)
+    available_cash_currency: Optional[str] = Field(None, min_length=3, max_length=8)
+    delete_symbols: Optional[List[str]] = Field(
+        None,
+        description="Optional cleared symbols to remove atomically in the same batch",
+    )
+    account_id: Optional[int] = Field(None, description="Optional account id; defaults to unified default portfolio")
+
+
+class PortfolioPositionBatchUpsertResponse(BaseModel):
+    account_id: int
+    saved_count: int
+    overwritten_count: int
+    deleted_count: int = 0
+    items: List[PortfolioPositionUpsertResponse] = Field(default_factory=list)
+    available_cash: Optional[float] = None
+    available_cash_currency: Optional[str] = None
+
+
+class PortfolioScreenshotHoldingItem(BaseModel):
+    symbol: str
+    name: Optional[str] = None
+    market: str
+    quantity: Optional[float] = None
+    avg_cost: Optional[float] = None
+    currency: str = "CNY"
+    confidence: Literal["high", "medium", "low"] = "medium"
+    warning: Optional[str] = None
+
+
+class PortfolioScreenshotClearedItem(BaseModel):
+    symbol: str
+    name: Optional[str] = None
+    market: str
+
+
+class PortfolioScreenshotParseResponse(BaseModel):
+    items: List[PortfolioScreenshotHoldingItem] = Field(default_factory=list)
+    cleared_items: List[PortfolioScreenshotClearedItem] = Field(default_factory=list)
+    available_cash: Optional[float] = None
+    available_cash_currency: Optional[str] = None
+    warnings: List[str] = Field(default_factory=list)
+    raw_text: Optional[str] = None
+
+
+class PortfolioEquityHistoryPoint(BaseModel):
+    date: str
+    total_market_value: float
+    total_cash: float = 0.0
+    cash_recorded: bool = True
+    total_assets: float
+    unrealized_pnl: float = 0.0
 
 
 class PortfolioAccountSnapshot(BaseModel):
@@ -193,6 +285,7 @@ class PortfolioAccountSnapshot(BaseModel):
     total_equity: float
     realized_pnl: float
     unrealized_pnl: float
+    today_pnl: Optional[float] = None
     fee_total: float
     tax_total: float
     fx_stale: bool
@@ -211,11 +304,14 @@ class PortfolioSnapshotResponse(BaseModel):
     total_equity: float
     realized_pnl: float
     unrealized_pnl: float
+    today_pnl: Optional[float] = None
+    today_pnl_pct: Optional[float] = None
     fee_total: float
     tax_total: float
     fx_stale: bool
     data_quality: str = "ok"
     limitations: List[str] = Field(default_factory=list)
+    equity_history: List[PortfolioEquityHistoryPoint] = Field(default_factory=list)
     accounts: List[PortfolioAccountSnapshot] = Field(default_factory=list)
 
 

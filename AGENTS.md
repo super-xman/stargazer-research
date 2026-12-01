@@ -11,14 +11,14 @@
 
 ## 1. 硬规则
 
-- 遵循目录边界：后端 `src/`、`data_provider/`、`api/`、`bot/`；Web `apps/dsa-web/`；桌面端 `apps/dsa-desktop/`；部署与流水线 `scripts/`、`.github/workflows/`、`docker/`。
+- 遵循目录边界：后端 `src/`、`data_provider/`、`api/`、`bot/`；跨端客户端 `apps/dsa-nsh/`（Web + Android）；旧版 Web `apps/dsa-web/`；部署与流水线 `scripts/`、`.github/workflows/`、`docker/`。
 - 未经明确确认，不执行 `git commit`、`git tag`、`git push`；commit message 使用英文，不添加 `Co-Authored-By`。
 - 不写死密钥、账号、路径、模型名、端口或环境差异逻辑；优先复用现有模块、配置入口、脚本和测试，不新增平行实现。
 - 默认稳定性优先，克制与当前任务无关的重构；禁止在仓库工作树内创建 `git worktree`（临时 worktree 放仓库外目录）。
-- 新增或变更配置项/环境变量时，必须同步 `.env.example` 与相关文档，并评估本地、Docker、GitHub Actions、API、Web、Desktop 影响。
-- 涉及用户可见能力、CLI/API 行为、部署方式、通知方式、报告结构变化时，必须同步更新相关 `docs/*.md` 与 `docs/CHANGELOG.md`：
-  - `docs/CHANGELOG.md` 的 `[Unreleased]` 段使用**扁平格式**：每条一行 `- [类型] 描述`（类型取值：`新功能`/`改进`/`修复`/`文档`/`测试`/`chore`），**禁止新增 `### 类目标题`**。
-  - `README.md` 仅承载首页级信息（定位、核心能力总览、快速开始、主要入口、赞助/合作），细则写入 `docs/*.md`。
+- 新增或变更配置项/环境变量时，必须同步 `.env.example` 与相关文档，并评估本地、Docker、GitHub Actions、API、Web、Android 影响。
+- **每次改动必须同步更新文档（多 Agent 协作上下文同步）**：本仓库由多个 Agent 协作开发，文档是跨 Agent 共享变更内容与最新契约的持久真源。后续任何代码、UI/跨端界面（如 `apps/dsa-nsh/`）、CLI/API、配置、策略、部署、通知或报告改动，**必须在同一轮交付中同步更新** `docs/CHANGELOG.md` 及受影响的 `docs/*.md` / 子模块 `README.md`（若仅调整内部测试或纯重构且确无任何外部契约与行为变化，须在交付说明中显式写明“无需更新文档及原因”）：
+  - `docs/CHANGELOG.md` 的 `[Unreleased]` 段使用**扁平格式**：每条一行 `- [类型] 描述`（类型取值：`新功能`/`改进`/`修复`/`文档`/`测试`/`chore`），**禁止新增 `### 类目标题`**；若本轮改动覆盖或调整了 `[Unreleased]` 中前序未发布条目的语义，必须一并修正前序条目，避免其他协作 Agent 读到过期或冲突记录。
+  - `README.md` 仅承载首页级信息（定位、核心能力总览、快速开始、主要入口、赞助/合作），细则写入 `docs/*.md` 或对应子模块文档（如 `apps/dsa-nsh/README.md`）。
   - 修改中英双语文档之一时，评估另一份是否同步；未同步须在交付说明中写明原因。
 - 修改报告格式、报告渲染或 Web UI 界面时，PR 描述须附受影响报告/页面截图（涉及前后差异优先附前后对比），无法截图时写明原因与可复现替代证据；一次性验收截图不得作为仓库文件合入。
 - 运行日志（`logger.*` / `logging.*`）统一使用简洁英文（由 `scripts/check_english_logs.py` 校验）；用户可见分析报告、推送通知、机器人回复与 Web UI 继续保留多语言配置（如 `REPORT_LANGUAGE`）；注释与 docstring 以清晰准确为准，与文件语境保持一致。
@@ -45,7 +45,7 @@
 ## 3. 仓库速览与常用命令
 
 - 定位：覆盖 A 股、港股、美股、日股、韩股、台股的股票智能分析系统（抓取数据 -> 技术/新闻分析 -> LLM 分析 -> 报告 -> 推送）。
-- 入口：`main.py`（分析/CLI）、`server.py`（FastAPI）、`apps/dsa-web/`（Web）、`apps/dsa-desktop/`（Electron）。
+- 入口：`main.py`（分析/CLI）、`server.py`（FastAPI）、`apps/dsa-nsh/`（Web + Android NSH 跨端）、`apps/dsa-web/`（旧版 React Web）。
 
 ```bash
 # 运行
@@ -56,16 +56,16 @@ uvicorn server:app --reload --host 0.0.0.0 --port 8000
 ./scripts/ci_gate.sh
 python -m pytest -m "not network"
 python -m py_compile <changed_python_files>
+./apps/dsa-nsh/scripts/build_web.sh
 cd apps/dsa-web && npm ci && npm run lint && npm run build
-cd apps/dsa-desktop && npm install && npm run build
 python scripts/check_ai_assets.py
 ```
 
 ## 4. 默认工作流
 
-1. 判断任务类型与改动边界（后端 / API / Web / Desktop / Workflow / Docs / AI 治理），识别高风险区域（配置语义、API/Schema、数据源 fallback、报告结构、认证、调度、发布、桌面启动链路）。
-2. 先读现有实现、配置、测试、工作流与文档，再做最小改动；文档与实际代码冲突时优先信可执行代码。
-3. 按 §5 验证矩阵检查，并按 §8 交付结构输出结果。
+1. 判断任务类型与改动边界（后端 / API / Web / Android / Workflow / Docs / AI 治理），识别高风险区域（配置语义、API/Schema、数据源 fallback、报告结构、认证、调度、发布）。
+2. 先读现有实现、配置、测试、工作流及 `docs/CHANGELOG.md` `[Unreleased]` 等相关文档（对齐其他协作 Agent 的近期变更），再做最小改动；文档与实际代码冲突时优先信可执行代码并顺手修正文档。
+3. 实施改动后在同一轮交付中同步更新 `docs/CHANGELOG.md` 与受影响文档，按 §5 验证矩阵检查，并按 §8 交付结构输出结果。
 
 ## 5. 验证矩阵
 
@@ -77,17 +77,15 @@ python scripts/check_ai_assets.py
 | `backend-gate` | `.github/workflows/ci.yml` | 汇总前置与后端测试门禁 | 是 |
 | `docker-build` | `.github/workflows/ci.yml` | Docker 构建与关键模块导入 smoke | 是（触发时） |
 | `web-gate` | `.github/workflows/ci.yml` | `npm run lint` + `npm test` (Vitest) + `npm run build` + Playwright smoke（含浏览器缓存） | 是（触发时） |
-| `desktop-tests` | `.github/workflows/ci.yml` | `apps/dsa-desktop` 单元测试（`npm test`） | 是（触发时） |
 | `site-gate` | `.github/workflows/ci.yml` | `apps/dsa-site` 文档站构建与契约测试 | 是（触发时） |
-| `desktop-futu-package-windows` / `desktop-futu-package-macos` | `.github/workflows/ci.yml` | 桌面端 Futu 打包验证 | 是（触发时） |
 | `ci-gate` | `.github/workflows/ci.yml` | 统一汇聚 PR / `merge_group` / `main` 全链路门禁结果 | 是 |
-| `release` | `.github/workflows/release.yml` | 统一原子发布编排（前置 Gate -> 原生 amd64/arm64 Docker 合并 manifest 与溯源 -> Windows/macOS 打包 -> Release） | tag/手动 |
+| `release` | `.github/workflows/release.yml` | 统一原子发布编排（前置 Gate -> 原生 amd64/arm64 Docker 合并 manifest 与溯源 -> Release） | tag/手动 |
 | `network-smoke` | `.github/workflows/network-smoke.yml` | `pytest -m network` + `scripts/test.sh quick` | 否 |
 | `pr-review` | `.github/workflows/pr-review.yml` | 手动触发的只读静态检查 + AI 审查 | 否 |
 
 按改动面执行本地检查：
 - Python 后端：优先 `./scripts/ci_gate.sh`，最低 `python -m py_compile` + 最近确定性测试。
-- Web / Desktop：Web 执行 `npm run lint && npm run build`；Desktop 先构建 Web 再构建 Electron，受平台限制未验证项须明确写出。
+- Web / 跨端客户端：NSH 跨端执行 `./apps/dsa-nsh/scripts/build_web.sh`（按需验证 Android）；旧版 Web 执行 `npm run lint && npm run build`，受平台限制未验证项须明确写出。
 - API / Schema / 认证：后端验证 + 受影响客户端构建，并明确写出字段/会话兼容性影响。
 - AI 治理与文档：治理资产改动须跑 `python scripts/check_ai_assets.py`；纯文档改动需核对命令与文件名与仓库一致。
 - 网络或三方依赖：先跑离线/确定性检查，确认 timeout、retry、fallback 与降级路径，未做在线验证须说明原因。
@@ -96,7 +94,7 @@ python scripts/check_ai_assets.py
 
 - 配置：新配置优先做到“不配置也可运行，配置后增强能力”，避免叠加互斥开关。
 - 数据源与通知：单一数据源或单一通知渠道失败不应拖垮整个分析主流程（除非明确要求 fail-fast）。
-- 客户端兼容：改 API / Schema / 认证 / 报告载荷时优先追加字段、保留旧字段或提供兼容层，同步评估 Web 与 Desktop。
+- 客户端兼容：改 API / Schema / 认证 / 报告载荷时优先追加字段、保留旧字段或提供兼容层，同步评估 `apps/dsa-nsh` 与 `apps/dsa-web`。
 - `EXTRACT_PROMPT`：修改 `src/services/image_stock_extractor.py` 中 `EXTRACT_PROMPT` 时，PR 描述须附完整最新 prompt。
 - 发布：自动 tag 默认 opt-in（仅 commit title 含 `#patch` / `#minor` / `#major` 触发）；手动 tag 须用 annotated tag。
 
@@ -116,8 +114,8 @@ python scripts/check_ai_assets.py
 ## 8. 默认交付结构
 
 交付结果直接聚焦事实与影响，禁止空泛套话：
-- `改了什么`（新增文件 vs 修改的既有运行时文件，带 `path:line`）
+- `改了什么`（新增文件 vs 修改的既有运行时与文档文件，带 `path:line`；若确无需改文档须写明原因）
 - `行为变化`（改前 vs 改后，谁会感知）
-- `影响面`（是否涉及配置/环境变量、API/CLI、UI/Web/Desktop、报告/通知、CI/Docker）
+- `影响面`（是否涉及配置/环境变量、API/CLI、UI/Web/Android、报告/通知、CI/Docker）
 - `验证情况与未验证项`
 - `不可逆变更`（仅在存在持久化/配置迁移/外部状态写入时展开恢复路径；否则写“无”）

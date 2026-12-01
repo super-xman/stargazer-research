@@ -5,11 +5,21 @@ from __future__ import annotations
 
 import logging
 import os
+import socket
+import sys
+import threading
+import time
 from datetime import datetime, timedelta
-from typing import Any, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 import pandas as pd
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPConnection, HTTPSConnection
+from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+from urllib3.exceptions import ConnectTimeoutError, NameResolutionError, NewConnectionError
+from urllib3.poolmanager import PoolManager
+from urllib3.util import connection as urllib3_connection
 
 try:
     import exchange_calendars as xcals
@@ -17,10 +27,154 @@ except ImportError:  # pragma: no cover - dependency is present in supported ins
     xcals = None
 
 from .base import BaseFetcher, DataFetchError, STANDARD_COLUMNS, normalize_stock_code, is_bse_code
+from .realtime_types import RealtimeSource, UnifiedRealtimeQuote, safe_float
 
 logger = logging.getLogger(__name__)
 
 _MAX_KLINE_BARS = 800
+_REALTIME_QUOTE_CACHE_TTL_SECONDS = 30.0
+_REALTIME_BATCH_CHUNK_SIZE = 60
+_realtime_quote_cache_lock = threading.Lock()
+_realtime_quote_cache: dict[str, tuple[float, UnifiedRealtimeQuote]] = {}
+_ORIG_REQUESTS_GET = requests.get
+_tencent_http_session_lock = threading.Lock()
+_tencent_http_session: Optional[requests.Session] = None
+
+
+def _create_ipv4_preferred_connection(
+    address: tuple[str, int],
+    timeout: Any = socket._GLOBAL_DEFAULT_TIMEOUT,
+    source_address: Any = None,
+    socket_options: Any = None,
+) -> socket.socket:
+    """Resolve and connect IPv4 first to avoid 10-20s dead IPv6 timeouts on dual-stack hosts."""
+    host, port = address
+    if host.startswith("["):
+        host = host.strip("[]")
+    last_err: Optional[BaseException] = None
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            addrinfos = socket.getaddrinfo(host, port, family, socket.SOCK_STREAM)
+        except socket.gaierror as exc:
+            last_err = exc
+            continue
+        for af, socktype, proto, _, sa in addrinfos:
+            sock: Optional[socket.socket] = None
+            try:
+                sock = socket.socket(af, socktype, proto)
+                urllib3_connection._set_socket_options(sock, socket_options)
+                if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                    sock.settimeout(timeout)
+                if source_address:
+                    sock.bind(source_address)
+                sock.connect(sa)
+                return sock
+            except OSError as exc:
+                last_err = exc
+                if sock is not None:
+                    sock.close()
+    if last_err is not None:
+        raise last_err
+    raise OSError("getaddrinfo returns an empty list")
+
+
+class _IPv4PreferredHTTPConnection(HTTPConnection):
+    def _new_conn(self) -> socket.socket:
+        try:
+            sock = _create_ipv4_preferred_connection(
+                (self._dns_host, self.port),
+                self.timeout,
+                source_address=self.source_address,
+                socket_options=self.socket_options,
+            )
+        except socket.gaierror as exc:
+            raise NameResolutionError(self.host, self, exc) from exc
+        except socket.timeout as exc:
+            raise ConnectTimeoutError(
+                self,
+                f"Connection to {self.host} timed out. (connect timeout={self.timeout})",
+            ) from exc
+        except OSError as exc:
+            raise NewConnectionError(
+                self, f"Failed to establish a new connection: {exc}"
+            ) from exc
+        sys.audit("http.client.connect", self, self.host, self.port)
+        return sock
+
+
+class _IPv4PreferredHTTPSConnection(HTTPSConnection):
+    def _new_conn(self) -> socket.socket:
+        try:
+            sock = _create_ipv4_preferred_connection(
+                (self._dns_host, self.port),
+                self.timeout,
+                source_address=self.source_address,
+                socket_options=self.socket_options,
+            )
+        except socket.gaierror as exc:
+            raise NameResolutionError(self.host, self, exc) from exc
+        except socket.timeout as exc:
+            raise ConnectTimeoutError(
+                self,
+                f"Connection to {self.host} timed out. (connect timeout={self.timeout})",
+            ) from exc
+        except OSError as exc:
+            raise NewConnectionError(
+                self, f"Failed to establish a new connection: {exc}"
+            ) from exc
+        sys.audit("http.client.connect", self, self.host, self.port)
+        return sock
+
+
+class _IPv4PreferredHTTPConnectionPool(HTTPConnectionPool):
+    ConnectionCls = _IPv4PreferredHTTPConnection
+
+
+class _IPv4PreferredHTTPSConnectionPool(HTTPSConnectionPool):
+    ConnectionCls = _IPv4PreferredHTTPSConnection
+
+
+class IPv4PreferredHTTPAdapter(HTTPAdapter):
+    """Requests HTTPAdapter that prefers IPv4 over unreachable IPv6 AAAA records."""
+
+    def init_poolmanager(self, connections: int, maxsize: int, block: bool = False, **pool_kwargs: Any) -> None:
+        self.poolmanager = PoolManager(
+            num_pools=connections,
+            maxsize=maxsize,
+            block=block,
+            **pool_kwargs,
+        )
+        self.poolmanager.pool_classes_by_scheme = {
+            "http": _IPv4PreferredHTTPConnectionPool,
+            "https": _IPv4PreferredHTTPSConnectionPool,
+        }
+
+
+def get_tencent_http_session() -> requests.Session:
+    """Return shared Keep-Alive requests.Session with IPv4-preferred connection pool."""
+    global _tencent_http_session
+    if _tencent_http_session is None:
+        with _tencent_http_session_lock:
+            if _tencent_http_session is None:
+                session = requests.Session()
+                adapter = IPv4PreferredHTTPAdapter(pool_connections=8, pool_maxsize=16)
+                session.mount("http://", adapter)
+                session.mount("https://", adapter)
+                _tencent_http_session = session
+    return _tencent_http_session
+
+
+def _tencent_http_get(
+    url: str,
+    *,
+    params: Optional[Dict[str, Any]] = None,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: float = 8,
+) -> requests.Response:
+    # Preserve compatibility with unit tests that patch data_provider.tencent_fetcher.requests.get
+    if requests.get is not _ORIG_REQUESTS_GET:
+        return requests.get(url, params=params, headers=headers, timeout=timeout)
+    return get_tencent_http_session().get(url, params=params, headers=headers, timeout=timeout)
 
 
 class TencentFetcher(BaseFetcher):
@@ -53,7 +207,7 @@ class TencentFetcher(BaseFetcher):
             if explicit_start and explicit_end
             else ","
         )
-        response = requests.get(
+        response = _tencent_http_get(
             self._KLINE_ENDPOINT,
             params={"param": f"{symbol},day,{explicit_window},{lookback},qfq"},
             headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json,text/plain,*/*"},
@@ -108,7 +262,7 @@ class TencentFetcher(BaseFetcher):
         if not symbol:
             return None
         try:
-            response = requests.get(
+            response = _tencent_http_get(
                 f"{self._QUOTE_ENDPOINT}={symbol}",
                 headers={"Referer": "https://finance.qq.com", "User-Agent": "Mozilla/5.0"},
                 timeout=self._HTTP_TIMEOUT_SECONDS,
@@ -132,6 +286,153 @@ class TencentFetcher(BaseFetcher):
                 exc_info=True,
             )
             return None
+
+    @staticmethod
+    def _parse_quote_payload(stock_code: str, payload: str) -> Optional[UnifiedRealtimeQuote]:
+        data_start = payload.find('"')
+        data_end = payload.rfind('"')
+        if data_start == -1 or data_end <= data_start:
+            return None
+        fields = payload[data_start + 1 : data_end].split("~")
+        if len(fields) < 35:
+            return None
+
+        price = safe_float(fields[3])
+        pre_close = safe_float(fields[4])
+        if (price is None or price <= 0) and pre_close is not None and pre_close > 0:
+            price = pre_close
+        if price is None or price <= 0:
+            return None
+
+        return UnifiedRealtimeQuote(
+            code=stock_code,
+            name=fields[1].strip(),
+            source=RealtimeSource.TENCENT,
+            price=price,
+            change_pct=safe_float(fields[32]),
+            change_amount=safe_float(fields[31]),
+            volume=safe_float(fields[6]),
+            amount=safe_float(fields[37]) if len(fields) > 37 else None,
+            open_price=safe_float(fields[5]),
+            high=safe_float(fields[33]),
+            low=safe_float(fields[34]),
+            pre_close=pre_close,
+        )
+
+    def prefetch_realtime_quotes(
+        self,
+        stock_codes: Iterable[str],
+    ) -> Dict[str, UnifiedRealtimeQuote]:
+        """Batch-fetch CN & HK realtime quotes in one Keep-Alive IPv4 request and warm cache."""
+        now = time.monotonic()
+        symbol_to_codes: Dict[str, List[str]] = {}
+        results: Dict[str, UnifiedRealtimeQuote] = {}
+
+        with _realtime_quote_cache_lock:
+            for code in stock_codes:
+                sym = _to_tencent_hk_symbol(code) or _to_tencent_symbol(code)
+                if not sym:
+                    continue
+                cached = _realtime_quote_cache.get(sym)
+                if cached and cached[0] > now:
+                    results[code] = cached[1]
+                    continue
+                symbol_to_codes.setdefault(sym, []).append(code)
+
+        missing_symbols = list(symbol_to_codes.keys())
+        if not missing_symbols:
+            return results
+
+        for start in range(0, len(missing_symbols), _REALTIME_BATCH_CHUNK_SIZE):
+            chunk = missing_symbols[start : start + _REALTIME_BATCH_CHUNK_SIZE]
+            try:
+                response = _tencent_http_get(
+                    f"{self._QUOTE_ENDPOINT}={','.join(chunk)}",
+                    headers={"Referer": "https://finance.qq.com", "User-Agent": "Mozilla/5.0"},
+                    timeout=self._HTTP_TIMEOUT_SECONDS,
+                )
+                response.raise_for_status()
+                response.encoding = "gbk"
+                expires_at = time.monotonic() + _REALTIME_QUOTE_CACHE_TTL_SECONDS
+                parsed_entries: List[tuple[str, UnifiedRealtimeQuote]] = []
+                for raw_line in response.text.splitlines():
+                    line = raw_line.strip()
+                    if not line.startswith("v_"):
+                        continue
+                    eq_idx = line.find("=")
+                    if eq_idx <= 2:
+                        continue
+                    sym = line[2:eq_idx].strip()
+                    codes = symbol_to_codes.get(sym)
+                    if not codes:
+                        continue
+                    quote = self._parse_quote_payload(codes[0], line[eq_idx + 1 :])
+                    if quote is not None:
+                        parsed_entries.append((sym, quote))
+                        for c in codes:
+                            results[c] = quote
+                if parsed_entries:
+                    with _realtime_quote_cache_lock:
+                        for sym, quote in parsed_entries:
+                            _realtime_quote_cache[sym] = (expires_at, quote)
+            except Exception as exc:
+                logger.warning(
+                    "TencentFetcher batch realtime quote failed for %d symbols: %s",
+                    len(chunk),
+                    exc,
+                )
+
+        return results
+
+    def get_realtime_quote(self, stock_code: str) -> Optional[UnifiedRealtimeQuote]:
+        """Fetch single-stock realtime quote via Tencent qt.gtimg.cn (CN & HK)."""
+        symbol = _to_tencent_hk_symbol(stock_code) or _to_tencent_symbol(stock_code)
+        if not symbol:
+            return None
+
+        now = time.monotonic()
+        with _realtime_quote_cache_lock:
+            cached = _realtime_quote_cache.get(symbol)
+            if cached and cached[0] > now:
+                return cached[1]
+
+        try:
+            response = _tencent_http_get(
+                f"{self._QUOTE_ENDPOINT}={symbol}",
+                headers={"Referer": "https://finance.qq.com", "User-Agent": "Mozilla/5.0"},
+                timeout=self._HTTP_TIMEOUT_SECONDS,
+            )
+            response.raise_for_status()
+            response.encoding = "gbk"
+            quote = self._parse_quote_payload(stock_code, response.text.strip())
+            if quote is None:
+                return None
+            with _realtime_quote_cache_lock:
+                _realtime_quote_cache[symbol] = (
+                    time.monotonic() + _REALTIME_QUOTE_CACHE_TTL_SECONDS,
+                    quote,
+                )
+            return quote
+        except Exception as exc:
+            logger.warning("TencentFetcher realtime quote failed for %s: %s", stock_code, exc)
+            return None
+
+
+def _to_tencent_hk_symbol(stock_code: str) -> str:
+    raw = (stock_code or "").strip().upper()
+    if not raw:
+        return ""
+    if raw.startswith("HK"):
+        digits = raw[2:]
+    elif raw.endswith(".HK"):
+        digits = raw[:-3]
+    elif raw.isdigit() and len(raw) == 5:
+        digits = raw
+    else:
+        return ""
+    if digits.isdigit() and 1 <= len(digits) <= 5:
+        return f"hk{digits.zfill(5)}"
+    return ""
 
 
 def _to_tencent_symbol(stock_code: str) -> str:

@@ -154,7 +154,13 @@ class BacktestService:
                     and expected_start_date is not None
                     and (
                         daily_window is None
-                        or len(daily_window.forward_bars) < int(eval_window_days)
+                        or (
+                            len(daily_window.forward_bars) < int(eval_window_days)
+                            and self._has_enough_elapsed_weekdays(
+                                expected_start_date,
+                                int(eval_window_days),
+                            )
+                        )
                     )
                 ):
                     self._try_fill_daily_data(
@@ -537,7 +543,7 @@ class BacktestService:
             message = "已找到历史分析记录，但回测计算失败，请查看后端日志或放宽筛选条件。"
         elif saved == 0 and completed == 0:
             diagnostics["empty_reason"] = "no_new_results"
-            message = "没有写入新的回测结果；如需覆盖已有结果，请启用强制重跑。"
+            message = "当前所有可评估记录均已结算，暂无新增回测结果。"
 
         if message:
             diagnostics["message"] = message
@@ -547,7 +553,11 @@ class BacktestService:
         self,
         *,
         code: Optional[str],
+        codes: Optional[List[str]] = None,
         eval_window_days: Optional[int] = None,
+        eval_status: Optional[str] = None,
+        skill: Optional[str] = None,
+        include_pending: bool = False,
         limit: int = 50,
         page: int = 1,
         analysis_date_from: Optional[date] = None,
@@ -561,32 +571,64 @@ class BacktestService:
             code, analysis_target, analysis_date_from=analysis_date_from,
             analysis_date_to=analysis_date_to, analysis_phase=analysis_phase,
         )
+        normalized_codes = self._normalize_codes_list(codes)
+        skill_filter = self._normalize_skill_filter(skill)
 
         phase_bucket = self._normalize_phase_filter(analysis_phase)
-        if eval_window_days is None and (analysis_date_from is not None or analysis_date_to is not None or phase_bucket is not None):
+        if eval_window_days is None and (
+            analysis_date_from is not None
+            or analysis_date_to is not None
+            or phase_bucket is not None
+            or skill_filter is not None
+        ):
             eval_window_days = self._infer_eval_window_for_query(
                 code=code,
                 engine_version=engine_version,
                 analysis_date_from=analysis_date_from,
                 analysis_date_to=analysis_date_to,
             )
-        if phase_bucket is not None:
-            return self._get_recent_evaluations_by_phase(
+
+        pending_items: List[Dict[str, Any]] = []
+        if include_pending and page == 1 and analysis_target is None:
+            target_window = int(
+                eval_window_days
+                if eval_window_days is not None
+                else getattr(config, "backtest_eval_window_days", 10)
+            )
+            pending_items = self.get_pending_verifications(
                 code=code,
+                codes=normalized_codes,
+                eval_window_days=target_window,
+                engine_version=engine_version,
+                skill_filter=skill_filter,
+                phase_bucket=phase_bucket,
+                limit=200,
+            )
+
+        if phase_bucket is not None or skill_filter is not None:
+            res = self._get_recent_evaluations_filtered(
+                code=code,
+                codes=normalized_codes,
                 eval_window_days=eval_window_days,
+                eval_status=eval_status,
                 engine_version=engine_version,
                 limit=limit,
                 page=page,
                 analysis_date_from=analysis_date_from,
                 analysis_date_to=analysis_date_to,
                 phase_bucket=phase_bucket,
+                skill_filter=skill_filter,
             )
+            res["pending_items"] = pending_items
+            return res
 
         offset = max(page - 1, 0) * limit
         rows, total = self.repo.get_results_paginated(
             code=code,
+            codes=normalized_codes,
             eval_window_days=eval_window_days,
             engine_version=engine_version,
+            eval_status=eval_status,
             analysis_date_from=analysis_date_from,
             analysis_date_to=analysis_date_to,
             days=None,
@@ -607,15 +649,18 @@ class BacktestService:
                     raw_result=raw_result,
                     report_type=report_type,
                     analysis_sentiment_score=analysis_sentiment_score,
+                    skills=self._extract_skills_from_snapshot(context_snapshot),
                 )
             )
-        return {"total": total, "page": page, "limit": limit, "items": items}
+        return {"total": total, "page": page, "limit": limit, "items": items, "pending_items": pending_items}
 
     def get_summary(
         self,
         *,
         scope: str,
         code: Optional[str],
+        codes: Optional[List[str]] = None,
+        skill: Optional[str] = None,
         eval_window_days: Optional[int] = None,
         analysis_date_from: Optional[date] = None,
         analysis_date_to: Optional[date] = None,
@@ -630,10 +675,19 @@ class BacktestService:
             code, analysis_target, analysis_date_from=analysis_date_from,
             analysis_date_to=analysis_date_to, analysis_phase=analysis_phase,
         )
+        normalized_codes = self._normalize_codes_list(codes)
+        skill_filter = self._normalize_skill_filter(skill)
         lookup_code = OVERALL_SENTINEL_CODE if scope == "overall" else code
 
         phase_bucket = self._normalize_phase_filter(analysis_phase)
-        if analysis_date_from is not None or analysis_date_to is not None or phase_bucket is not None:
+        has_dynamic_filter = (
+            analysis_date_from is not None
+            or analysis_date_to is not None
+            or phase_bucket is not None
+            or normalized_codes is not None
+            or skill_filter is not None
+        )
+        if has_dynamic_filter:
             if eval_window_days is None:
                 eval_window_days = self._infer_eval_window_for_query(
                     code=code,
@@ -644,6 +698,7 @@ class BacktestService:
             ew = int(eval_window_days) if eval_window_days is not None else None
             count = self.repo.count_results(
                 code=code,
+                codes=normalized_codes,
                 eval_window_days=ew,
                 engine_version=engine_version,
                 analysis_date_from=analysis_date_from,
@@ -656,51 +711,61 @@ class BacktestService:
                         "narrow the analysis date range, stock code, or evaluation window."
                     )
                 raise ValueError("Date-filtered summary matches too many rows; narrow the analysis date range or stock code.")
-            if phase_bucket is not None:
-                rows_with_context = self.repo.list_results_with_context(
-                    code=code,
-                    eval_window_days=ew,
-                    engine_version=engine_version,
-                    analysis_date_from=analysis_date_from,
-                    analysis_date_to=analysis_date_to,
-                    limit=self.MAX_DYNAMIC_SUMMARY_ROWS + 1,
-                )
-                if len(rows_with_context) > self.MAX_DYNAMIC_SUMMARY_ROWS:
-                    raise ValueError(
-                        "Phase-filtered summary matches too many rows; narrow the analysis date range or stock code."
-                    )
-                filtered_pairs = [
-                    (row, snapshot)
-                    for row, snapshot in rows_with_context
-                    if self._phase_bucket_from_snapshot(snapshot) == phase_bucket
-                ]
-                phase_counts = self._phase_counts_from_contexts([snapshot for _, snapshot in filtered_pairs])
-                filtered_rows = [row for row, _ in filtered_pairs]
-                return self._build_dynamic_summary(
-                    rows=filtered_rows,
-                    scope=scope,
-                    code=lookup_code,
-                    eval_window_days=int(eval_window_days) if eval_window_days is not None else None,
-                    engine_version=engine_version,
-                    max_rows=self.MAX_DYNAMIC_SUMMARY_ROWS,
-                    phase_breakdown=phase_counts["phase_breakdown"],
-                    raw_phase_counts=phase_counts["raw_phase_counts"],
-                )
-            rows = self.repo.list_results(
+
+            rows_with_ctx_type = self.repo.list_results_with_context_and_type(
                 code=code,
+                codes=normalized_codes,
                 eval_window_days=ew,
                 engine_version=engine_version,
                 analysis_date_from=analysis_date_from,
                 analysis_date_to=analysis_date_to,
+                limit=self.MAX_DYNAMIC_SUMMARY_ROWS + 1,
             )
-            return self._build_dynamic_summary(
-                rows=rows,
+            if len(rows_with_ctx_type) > self.MAX_DYNAMIC_SUMMARY_ROWS:
+                if phase_bucket is not None:
+                    raise ValueError(
+                        "Phase-filtered summary matches too many rows; narrow the analysis date range or stock code."
+                    )
+                raise ValueError("Date-filtered summary matches too many rows; narrow the analysis date range or stock code.")
+
+            pre_skill_triples = [
+                (row, snapshot, report_type)
+                for row, snapshot, report_type in rows_with_ctx_type
+                if phase_bucket is None or self._phase_bucket_from_snapshot(snapshot) == phase_bucket
+            ]
+            filtered_triples = [
+                (row, snapshot, report_type)
+                for row, snapshot, report_type in pre_skill_triples
+                if self._matches_skill_filter(
+                    self._extract_skills_from_snapshot(snapshot),
+                    report_type,
+                    skill_filter,
+                )
+            ]
+
+            phase_breakdown = None
+            raw_phase_counts = None
+            if phase_bucket is not None:
+                phase_counts = self._phase_counts_from_contexts([snapshot for _, snapshot, _ in filtered_triples])
+                phase_breakdown = phase_counts["phase_breakdown"]
+                raw_phase_counts = phase_counts["raw_phase_counts"]
+
+            dynamic_summary = self._build_dynamic_summary(
+                rows=[row for row, _, _ in filtered_triples],
                 scope=scope,
                 code=lookup_code,
                 eval_window_days=int(eval_window_days) if eval_window_days is not None else None,
                 engine_version=engine_version,
                 max_rows=self.MAX_DYNAMIC_SUMMARY_ROWS,
+                phase_breakdown=phase_breakdown,
+                raw_phase_counts=raw_phase_counts,
             )
+            dynamic_summary["framework_breakdown"] = self._compute_framework_breakdown(
+                rows_with_ctx_type=pre_skill_triples,
+                eval_window_days=int(dynamic_summary["eval_window_days"]),
+                engine_version=engine_version,
+            )
+            return dynamic_summary
 
         summary = self.repo.get_summary(
             scope=scope,
@@ -711,7 +776,27 @@ class BacktestService:
         )
         if summary is None:
             return None
-        return self._summary_to_dict(summary)
+        summary_dict = self._summary_to_dict(summary)
+        if analysis_target is None:
+            summary_window = int(summary_dict["eval_window_days"])
+            row_count = self.repo.count_results(
+                code=code if scope == "stock" else None,
+                eval_window_days=summary_window,
+                engine_version=engine_version,
+            )
+            if row_count <= self.MAX_DYNAMIC_SUMMARY_ROWS:
+                rows_with_ctx_type = self.repo.list_results_with_context_and_type(
+                    code=code if scope == "stock" else None,
+                    eval_window_days=summary_window,
+                    engine_version=engine_version,
+                    limit=self.MAX_DYNAMIC_SUMMARY_ROWS,
+                )
+                summary_dict["framework_breakdown"] = self._compute_framework_breakdown(
+                    rows_with_ctx_type=rows_with_ctx_type,
+                    eval_window_days=summary_window,
+                    engine_version=engine_version,
+                )
+        return summary_dict
 
     def get_global_summary(self, *, eval_window_days: Optional[int] = None) -> Optional[Dict[str, Any]]:
         """Return overall backtest metrics normalized for Agent memory consumers."""
@@ -760,17 +845,20 @@ class BacktestService:
         )
         return windows[0] if windows else None
 
-    def _get_recent_evaluations_by_phase(
+    def _get_recent_evaluations_filtered(
         self,
         *,
         code: Optional[str],
+        codes: Optional[List[str]] = None,
         eval_window_days: Optional[int],
+        eval_status: Optional[str] = None,
         engine_version: str,
         limit: int,
         page: int,
         analysis_date_from: Optional[date],
         analysis_date_to: Optional[date],
-        phase_bucket: str,
+        phase_bucket: Optional[str],
+        skill_filter: Optional[str] = None,
     ) -> Dict[str, Any]:
         page_offset = max(page - 1, 0) * limit
         batch_size = max(100, min(500, limit * 4))
@@ -787,6 +875,7 @@ class BacktestService:
                 Optional[str],
                 Optional[str],
                 Optional[int],
+                Optional[List[str]],
             ]
         ] = []
 
@@ -797,7 +886,9 @@ class BacktestService:
             batch_limit = min(batch_size, remaining_probe_rows)
             batch = self.repo.get_results_with_context_batch(
                 code=code,
+                codes=codes,
                 eval_window_days=eval_window_days,
+                eval_status=eval_status,
                 engine_version=engine_version,
                 analysis_date_from=analysis_date_from,
                 analysis_date_to=analysis_date_to,
@@ -823,10 +914,25 @@ class BacktestService:
             ) in batch:
                 summary = extract_market_phase_summary(context_snapshot)
                 bucket = self._phase_bucket_from_summary(summary)
-                if bucket != phase_bucket:
+                if phase_bucket is not None and bucket != phase_bucket:
+                    continue
+                skills = self._extract_skills_from_snapshot(context_snapshot)
+                if not self._matches_skill_filter(skills, report_type, skill_filter):
                     continue
                 if matched_total >= page_offset and len(page_rows) < limit:
-                    page_rows.append((result, stock_name, trend_prediction, summary, bucket, raw_result, report_type, analysis_sentiment_score))
+                    page_rows.append(
+                        (
+                            result,
+                            stock_name,
+                            trend_prediction,
+                            summary,
+                            bucket,
+                            raw_result,
+                            report_type,
+                            analysis_sentiment_score,
+                            skills,
+                        )
+                    )
                 matched_total += 1
             if len(batch) < batch_limit:
                 break
@@ -841,10 +947,223 @@ class BacktestService:
                 raw_result=raw_result,
                 report_type=report_type,
                 analysis_sentiment_score=analysis_sentiment_score,
+                skills=skills,
             )
-            for result, stock_name, trend_prediction, summary, bucket, raw_result, report_type, analysis_sentiment_score in page_rows
+            for result, stock_name, trend_prediction, summary, bucket, raw_result, report_type, analysis_sentiment_score, skills in page_rows
         ]
         return {"total": matched_total, "page": page, "limit": limit, "items": items}
+
+    def get_pending_verifications(
+        self,
+        *,
+        code: Optional[str] = None,
+        codes: Optional[List[str]] = None,
+        eval_window_days: int = 10,
+        engine_version: str = "v1.1",
+        skill_filter: Optional[str] = None,
+        phase_bucket: Optional[str] = None,
+        limit: int = 12,
+    ) -> List[Dict[str, Any]]:
+        """Return recent unmatured stock analyses with local trading-day progress (zero network I/O)."""
+        candidates = self.repo.get_pending_candidates(
+            code=code,
+            codes=codes,
+            eval_window_days=int(eval_window_days),
+            engine_version=engine_version,
+            limit=max(limit * 3, 24),
+        )
+        pending: List[Dict[str, Any]] = []
+        for analysis in candidates:
+            if len(pending) >= limit:
+                break
+            report_type = getattr(analysis, "report_type", None)
+            snapshot = getattr(analysis, "context_snapshot", None)
+            if phase_bucket is not None and self._phase_bucket_from_snapshot(snapshot) != phase_bucket:
+                continue
+            skills = self._extract_skills_from_snapshot(snapshot)
+            if not self._matches_skill_filter(skills, report_type, skill_filter):
+                continue
+
+            analysis_date = self._resolve_analysis_date(analysis)
+            elapsed_days = 0
+            start_price: Optional[float] = None
+            latest_close: Optional[float] = None
+            floating_return_pct: Optional[float] = None
+
+            if analysis_date is not None:
+                try:
+                    start_resolution = resolve_stock_daily_start(
+                        stock_code=analysis.code,
+                        context_snapshot=snapshot,
+                        analysis_date=analysis_date,
+                        engine_version=engine_version,
+                    )
+                    daily_identity = start_resolution.identity
+                    local_start_date = start_resolution.backtest_start_date
+                    if daily_identity is not None and local_start_date is not None:
+                        daily_window = resolve_stock_daily_window(
+                            stock_repo=self.stock_repo,
+                            code_candidates=list(daily_identity.code_candidates),
+                            expected_start_date=local_start_date,
+                            eval_window_days=int(eval_window_days),
+                        )
+                        if daily_window is not None:
+                            start_price = (
+                                float(daily_window.start_bar.close)
+                                if daily_window.start_bar.close is not None
+                                else None
+                            )
+                            elapsed_days = min(len(daily_window.forward_bars), int(eval_window_days))
+                            if daily_window.forward_bars and daily_window.forward_bars[-1].close is not None:
+                                latest_close = float(daily_window.forward_bars[-1].close)
+                            if start_price and start_price > 0 and latest_close is not None:
+                                floating_return_pct = round(
+                                    (latest_close - start_price) / start_price * 100, 2
+                                )
+                except Exception as exc:
+                    logger.debug("Pending verification progress probe skipped for %s: %s", analysis.code, exc)
+
+            parsed_raw = parse_json_field(getattr(analysis, "raw_result", None))
+            raw = parsed_raw if isinstance(parsed_raw, dict) else {}
+            action_fields = build_action_fields(
+                operation_advice=raw.get("operation_advice") or getattr(analysis, "operation_advice", None),
+                explicit_action=raw.get("action"),
+                report_type=report_type,
+                report_language=raw.get("report_language"),
+                sentiment_score=(
+                    raw.get("sentiment_score")
+                    if raw.get("sentiment_score") is not None
+                    else getattr(analysis, "sentiment_score", None)
+                ),
+                guardrail_reason=raw.get("guardrail_reason") or raw.get("downgrade_reason"),
+                align_with_score=True,
+            )
+            position_rec = BacktestEngine.infer_position_recommendation(
+                getattr(analysis, "operation_advice", None) or action_fields.get("action_label")
+            )
+            remaining_days = max(0, int(eval_window_days) - elapsed_days)
+            pending.append(
+                {
+                    "analysis_history_id": int(analysis.id),
+                    "code": str(analysis.code),
+                    "stock_name": getattr(analysis, "name", None),
+                    "analysis_date": analysis_date.isoformat() if analysis_date else None,
+                    "eval_window_days": int(eval_window_days),
+                    "elapsed_trading_days": elapsed_days,
+                    "remaining_trading_days": remaining_days,
+                    "operation_advice": getattr(analysis, "operation_advice", None),
+                    "action_label": action_fields.get("action_label"),
+                    "trend_prediction": getattr(analysis, "trend_prediction", None),
+                    "position_recommendation": position_rec,
+                    "report_type": report_type,
+                    "skills": skills,
+                    "start_price": start_price,
+                    "latest_close": latest_close,
+                    "floating_return_pct": floating_return_pct,
+                }
+            )
+        return pending
+
+    @classmethod
+    def _compute_framework_breakdown(
+        cls,
+        *,
+        rows_with_ctx_type: List[Tuple[BacktestResult, Optional[str], Optional[str]]],
+        eval_window_days: int,
+        engine_version: str,
+    ) -> List[Dict[str, Any]]:
+        buckets: Dict[str, List[BacktestResult]] = {}
+        for row, snapshot, report_type in rows_with_ctx_type:
+            if report_type == "market_review":
+                continue
+            if getattr(row, "engine_version", None) != engine_version:
+                continue
+            if getattr(row, "eval_window_days", None) != eval_window_days:
+                continue
+            skills = cls._extract_skills_from_snapshot(snapshot)
+            if skills:
+                for sid in skills:
+                    buckets.setdefault(sid, []).append(row)
+            else:
+                buckets.setdefault("default", []).append(row)
+
+        core_order = {
+            "wyckoff_chan_dow": 0,
+            "growth_quality": 1,
+            "event_driven": 2,
+            "hot_theme": 3,
+            "default": 99,
+        }
+        items: List[Dict[str, Any]] = []
+        for sid, bucket_rows in buckets.items():
+            agg = BacktestEngine.compute_summary(
+                results=bucket_rows,
+                scope="framework",
+                code=sid,
+                eval_window_days=eval_window_days,
+                engine_version=engine_version,
+            )
+            items.append(
+                {
+                    "id": sid,
+                    "total_count": agg["total_evaluations"],
+                    "completed_count": agg["completed_count"],
+                    "insufficient_count": agg["insufficient_count"],
+                    "long_count": agg["long_count"],
+                    "cash_count": agg["cash_count"],
+                    "win_count": agg["win_count"],
+                    "loss_count": agg["loss_count"],
+                    "neutral_count": agg["neutral_count"],
+                    "direction_accuracy_pct": agg["direction_accuracy_pct"],
+                    "win_rate_pct": agg["win_rate_pct"],
+                    "avg_stock_return_pct": agg["avg_stock_return_pct"],
+                    "avg_simulated_return_pct": agg["avg_simulated_return_pct"],
+                    "excess_return_pct": agg["excess_return_pct"],
+                    "avg_long_return_pct": agg["avg_long_return_pct"],
+                    "cash_avoid_count": agg["cash_avoid_count"],
+                    "cash_avoid_rate_pct": agg["cash_avoid_rate_pct"],
+                    "avg_cash_avoided_pct": agg["avg_cash_avoided_pct"],
+                    "stop_loss_trigger_rate": agg["stop_loss_trigger_rate"],
+                    "take_profit_trigger_rate": agg["take_profit_trigger_rate"],
+                }
+            )
+        items.sort(key=lambda x: (core_order.get(x["id"], 50), -int(x["completed_count"]), x["id"]))
+        return items
+
+    @classmethod
+    def _normalize_codes_list(cls, codes: Optional[List[str]]) -> Optional[List[str]]:
+        if codes is None:
+            return None
+        normalized: List[str] = []
+        for raw in codes:
+            token = str(raw or "").strip()
+            if not token:
+                continue
+            normalized.append(cls._normalize_code(token))
+        return list(dict.fromkeys(code for code in normalized if code))
+
+    @staticmethod
+    def _normalize_skill_filter(value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        text = str(value or "").strip()
+        if not text or text.lower() == "all":
+            return None
+        return text
+
+    @staticmethod
+    def _matches_skill_filter(
+        skills: Optional[List[str]],
+        report_type: Optional[str],
+        skill_filter: Optional[str],
+    ) -> bool:
+        if skill_filter is None:
+            return True
+        if report_type == "market_review":
+            return False
+        if skill_filter == "default":
+            return not skills
+        return bool(skills and skill_filter in skills)
 
     @staticmethod
     def _normalize_phase_filter(value: Optional[str]) -> Optional[str]:
@@ -892,6 +1211,34 @@ class BacktestService:
         )
         return None
 
+    @staticmethod
+    def _has_enough_elapsed_weekdays(
+        start_date: date,
+        eval_window_days: int,
+        today: Optional[date] = None,
+    ) -> bool:
+        """Return True if at least ``eval_window_days`` Mon-Fri weekdays have elapsed since ``start_date``.
+
+        When fewer weekdays have elapsed than ``eval_window_days``, no exchange can
+        possibly have a complete forward bar window yet, so network K-line backfill
+        into future dates would be futile and slow.
+        """
+        end_date = today or date.today()
+        delta_days = (end_date - start_date).days
+        if delta_days < eval_window_days:
+            return False
+        if delta_days >= eval_window_days * 2 + 4:
+            return True
+        cursor = start_date + timedelta(days=1)
+        weekdays = 0
+        while cursor <= end_date:
+            if cursor.weekday() < 5:
+                weekdays += 1
+                if weekdays >= eval_window_days:
+                    return True
+            cursor += timedelta(days=1)
+        return False
+
     def _try_fill_daily_data(self, *, code: str, analysis_date: date, eval_window_days: int) -> None:
         refill_code = str(code or "").strip()
         if not refill_code:
@@ -900,8 +1247,10 @@ class BacktestService:
         try:
             from data_provider.base import DataFetcherManager
 
-            # fetch a window that covers start + forward bars
-            end_date = analysis_date + timedelta(days=max(eval_window_days * 2, 30))
+            # fetch a window that covers start + forward bars without querying future calendar dates
+            today = date.today()
+            raw_end_date = analysis_date + timedelta(days=max(eval_window_days * 2, 30))
+            end_date = min(raw_end_date, today) if today >= analysis_date else raw_end_date
             manager = DataFetcherManager()
             df, source = manager.get_daily_data(
                 stock_code=refill_code,
@@ -991,6 +1340,19 @@ class BacktestService:
         )
 
     @staticmethod
+    def _extract_skills_from_snapshot(context_snapshot: Any) -> Optional[List[str]]:
+        snapshot = parse_json_field(context_snapshot)
+        if not isinstance(snapshot, dict):
+            return None
+        raw_skills = snapshot.get("skills")
+        if not raw_skills and isinstance(snapshot.get("enhanced_context"), dict):
+            raw_skills = snapshot["enhanced_context"].get("skills")
+        if not isinstance(raw_skills, list):
+            return None
+        cleaned = [str(item).strip() for item in raw_skills if isinstance(item, str) and item.strip()]
+        return cleaned or None
+
+    @staticmethod
     def _result_to_dict(
         row: BacktestResult,
         stock_name: Optional[str] = None,
@@ -1000,6 +1362,7 @@ class BacktestService:
         raw_result: Optional[Any] = None,
         report_type: Optional[str] = None,
         analysis_sentiment_score: Optional[int] = None,
+        skills: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         parsed_raw_result = parse_json_field(raw_result)
         raw = parsed_raw_result if isinstance(parsed_raw_result, dict) else {}
@@ -1053,10 +1416,27 @@ class BacktestService:
             "simulated_exit_price": row.simulated_exit_price,
             "simulated_exit_reason": row.simulated_exit_reason,
             "simulated_return_pct": row.simulated_return_pct,
+            "report_type": report_type,
+            "skills": skills,
         }
 
     @staticmethod
     def _summary_to_dict(row: BacktestSummary) -> Dict[str, Any]:
+        diagnostics = json.loads(row.diagnostics_json) if row.diagnostics_json else {}
+        if not isinstance(diagnostics, dict):
+            diagnostics = {}
+        rb = diagnostics.get("return_breakdown")
+        if not isinstance(rb, dict):
+            rb = {}
+        excess_return_pct = rb.get("excess_return_pct")
+        if (
+            excess_return_pct is None
+            and row.avg_simulated_return_pct is not None
+            and row.avg_stock_return_pct is not None
+        ):
+            excess_return_pct = round(
+                float(row.avg_simulated_return_pct) - float(row.avg_stock_return_pct), 2
+            )
         return {
             "scope": row.scope,
             "code": None if row.code == OVERALL_SENTINEL_CODE else row.code,
@@ -1076,12 +1456,18 @@ class BacktestService:
             "neutral_rate_pct": row.neutral_rate_pct,
             "avg_stock_return_pct": row.avg_stock_return_pct,
             "avg_simulated_return_pct": row.avg_simulated_return_pct,
+            "excess_return_pct": excess_return_pct,
+            "avg_long_return_pct": rb.get("avg_long_return_pct"),
+            "cash_avoid_count": rb.get("cash_avoid_count"),
+            "cash_avoid_rate_pct": rb.get("cash_avoid_rate_pct"),
+            "avg_cash_avoided_pct": rb.get("avg_cash_avoided_pct"),
             "stop_loss_trigger_rate": row.stop_loss_trigger_rate,
             "take_profit_trigger_rate": row.take_profit_trigger_rate,
             "ambiguous_rate": row.ambiguous_rate,
             "avg_days_to_first_hit": row.avg_days_to_first_hit,
+            "framework_breakdown": [],
             "advice_breakdown": json.loads(row.advice_breakdown_json) if row.advice_breakdown_json else {},
-            "diagnostics": json.loads(row.diagnostics_json) if row.diagnostics_json else {},
+            "diagnostics": diagnostics,
         }
 
     @staticmethod

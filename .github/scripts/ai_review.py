@@ -34,7 +34,7 @@ REVIEW_PATHS = [
     '.github/workflows/*.yaml',
     '.github/scripts/*.py',
     'apps/dsa-web/**',
-    'apps/dsa-desktop/**',
+    'apps/dsa-nsh/**',
     'templates/**',
     'scripts/**',
     '.github/release.yml',

@@ -3456,6 +3456,155 @@ class BacktestServiceTestCase(unittest.TestCase):
         self.assertEqual(legacy_row.start_price, 90.0)
         self.assertEqual(legacy_row.end_close, 100.0)
 
+    def test_multi_code_skill_breakdown_and_pending_verifications(self) -> None:
+        service = BacktestService(self.db)
+
+        with self.db.get_session() as session:
+            a1 = AnalysisHistory(
+                query_id="q_fw_1",
+                code="601166",
+                name="兴业银行",
+                report_type="detailed",
+                sentiment_score=82,
+                operation_advice="买入",
+                trend_prediction="看多",
+                analysis_summary="wyckoff long",
+                created_at=datetime(2024, 3, 4, 16, 0, 0),
+                context_snapshot=json.dumps({
+                    "enhanced_context": {"date": "2024-03-04", "skills": ["wyckoff_chan_dow"]},
+                    "market_phase_summary": {
+                        "market": "cn",
+                        "phase": "postmarket",
+                        "effective_daily_bar_date": "2024-03-04",
+                    },
+                }),
+            )
+            a2 = AnalysisHistory(
+                query_id="q_fw_2",
+                code="300850",
+                name="新强联",
+                report_type="detailed",
+                sentiment_score=40,
+                operation_advice="观望",
+                trend_prediction="震荡偏弱",
+                analysis_summary="growth cash",
+                created_at=datetime(2024, 3, 4, 16, 5, 0),
+                context_snapshot=json.dumps({
+                    "enhanced_context": {"date": "2024-03-04", "skills": ["growth_quality"]},
+                    "market_phase_summary": {
+                        "market": "cn",
+                        "phase": "postmarket",
+                        "effective_daily_bar_date": "2024-03-04",
+                    },
+                }),
+            )
+            a3_pending = AnalysisHistory(
+                query_id="q_fw_pending",
+                code="601166",
+                name="兴业银行",
+                report_type="detailed",
+                sentiment_score=78,
+                operation_advice="分批低吸",
+                trend_prediction="看多",
+                analysis_summary="pending report",
+                created_at=datetime(2024, 3, 6, 16, 0, 0),
+                context_snapshot=json.dumps({
+                    "enhanced_context": {"date": "2024-03-06", "skills": ["wyckoff_chan_dow"]},
+                    "market_phase_summary": {
+                        "market": "cn",
+                        "phase": "postmarket",
+                        "effective_daily_bar_date": "2024-03-06",
+                    },
+                }),
+            )
+            session.add_all([a1, a2, a3_pending])
+            session.add_all([
+                StockDaily(code="601166", date=date(2024, 3, 4), open=100.0, high=102.0, low=99.0, close=100.0),
+                StockDaily(code="601166", date=date(2024, 3, 5), open=101.0, high=106.0, low=100.0, close=105.0),
+                StockDaily(code="601166", date=date(2024, 3, 6), open=105.0, high=108.0, low=104.0, close=106.0),
+                StockDaily(code="601166", date=date(2024, 3, 7), open=106.0, high=110.0, low=105.0, close=109.18),
+                StockDaily(code="300850", date=date(2024, 3, 4), open=20.0, high=20.5, low=19.8, close=20.0),
+                StockDaily(code="300850", date=date(2024, 3, 5), open=19.8, high=19.9, low=18.5, close=19.0),
+                StockDaily(code="300850", date=date(2024, 3, 6), open=19.0, high=19.2, low=18.0, close=18.4),
+            ])
+            session.commit()
+
+        with patch.object(BacktestService, "_try_fill_daily_data", return_value=None):
+            stats = service.run_backtest(
+                force=False,
+                eval_window_days=2,
+                min_age_days=0,
+                analysis_date_from=date(2024, 3, 1),
+                limit=20,
+            )
+        self.assertEqual(stats["completed"], 2)
+        self.assertEqual(stats["insufficient"], 1)
+
+        # Filtered summary over the two holdings carries framework_breakdown & offensive/defensive metrics
+        holdings_summary = service.get_summary(
+            scope="overall",
+            code=None,
+            codes=["601166", "300850"],
+            eval_window_days=2,
+        )
+        self.assertIsNotNone(holdings_summary)
+        assert holdings_summary is not None
+        self.assertEqual(holdings_summary["avg_long_return_pct"], 6.0)
+        self.assertEqual(holdings_summary["cash_avoid_rate_pct"], 100.0)
+        self.assertEqual(holdings_summary["avg_cash_avoided_pct"], 8.0)
+        self.assertEqual(holdings_summary["excess_return_pct"], 4.0)
+        fw_ids = [item["id"] for item in holdings_summary["framework_breakdown"]]
+        self.assertEqual(fw_ids, ["wyckoff_chan_dow", "growth_quality"])
+
+        # Skill-filtered summary updates KPIs for chosen framework while retaining full framework_breakdown
+        wyckoff_summary = service.get_summary(
+            scope="overall",
+            code=None,
+            codes=["601166", "300850"],
+            skill="wyckoff_chan_dow",
+            eval_window_days=2,
+        )
+        assert wyckoff_summary is not None
+        self.assertEqual(wyckoff_summary["completed_count"], 1)
+        self.assertEqual(wyckoff_summary["direction_accuracy_pct"], 100.0)
+        self.assertEqual(len(wyckoff_summary["framework_breakdown"]), 2)
+
+        # Multi-code (holdings) filter + eval_status="completed" + include_pending=True
+        evals = service.get_recent_evaluations(
+            code=None,
+            codes=["601166"],
+            eval_window_days=2,
+            eval_status="completed",
+            include_pending=True,
+            limit=20,
+            page=1,
+        )
+        self.assertEqual(evals["total"], 1)
+        self.assertEqual(evals["items"][0]["code"], "601166")
+        self.assertEqual(len(evals["pending_items"]), 1)
+        pending_item = evals["pending_items"][0]
+        self.assertEqual(pending_item["code"], "601166")
+        self.assertEqual(pending_item["elapsed_trading_days"], 1)
+        self.assertEqual(pending_item["remaining_trading_days"], 1)
+        self.assertEqual(pending_item["floating_return_pct"], 3.0)
+
+    def test_skips_futile_network_refill_when_elapsed_weekdays_below_window(self) -> None:
+        self.assertFalse(
+            BacktestService._has_enough_elapsed_weekdays(
+                date(2026, 11, 26), 5, today=date(2026, 11, 30)
+            )
+        )
+        self.assertTrue(
+            BacktestService._has_enough_elapsed_weekdays(
+                date(2026, 11, 26), 1, today=date(2026, 11, 30)
+            )
+        )
+        self.assertTrue(
+            BacktestService._has_enough_elapsed_weekdays(
+                date(2026, 11, 26), 2, today=date(2026, 11, 30)
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

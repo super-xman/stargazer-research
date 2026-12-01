@@ -14,6 +14,7 @@ from api.v1.errors import api_error
 from src.config import Config
 from src.services.screening.config import Config as ScreeningRuntimeConfig
 from src.services.screening.filter import check_hard_filters, validate_check_snapshot
+from src.services.screening.pipeline import resolve_strategy_expression
 from src.services.screening.strategy import load_all_strategies
 from src.services.screening_service import ScreeningService, _ensure_screening_enabled
 from src.services.system_config_service import ConfigConflictError, SystemConfigService
@@ -26,14 +27,20 @@ router = APIRouter()
 
 class ScreeningScreenRequest(BaseModel):
     market: str = Field("cn", min_length=1, max_length=16)
-    strategy: str = Field("dual_low", min_length=1, max_length=64)
-    max_results: int = Field(20, ge=1, le=100)
+    strategy: str = Field("dual_low", min_length=0, max_length=128)
+    max_results: int = Field(3, ge=1, le=100)
     variant_seed: str = Field("", max_length=128)
+    custom_spec: Optional[Dict[str, Any]] = None
+
+
+class ScreeningCustomParseRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=500)
+    market: str = Field("cn", min_length=1, max_length=16)
 
 
 class ScreeningCheckRequest(BaseModel):
     market: Literal["cn", "us"] = "cn"
-    strategy: str = Field("dual_low", min_length=1, max_length=64)
+    strategy: str = Field("dual_low", min_length=1, max_length=128)
     snapshot: Dict[str, Any] = Field(description="One supplied row; no live data is fetched")
 
     @field_validator("snapshot", mode="before")
@@ -76,6 +83,8 @@ class ScreeningStrategyResponse(BaseModel):
     market_scope: List[str] = Field(default_factory=list)
     market: str = ""
     analysis_skills: List[str] = Field(default_factory=list)
+    style: Dict[str, Any] = Field(default_factory=dict)
+    hard_filter_badges: List[str] = Field(default_factory=list)
 
 
 class ScreeningScreenAccepted(BaseModel):
@@ -177,8 +186,9 @@ def screening_check(
     _ensure_screening_enabled(config)
     strategies = load_all_strategies(ScreeningRuntimeConfig.from_env().strategies_dir)
     # Lookup catalog IDs only; never interpolate caller input into a file path.
-    strategy = strategies.get(request.strategy)
-    if strategy is None:
+    try:
+        strategy, _ = resolve_strategy_expression(request.strategy, strategies)
+    except ValueError:
         raise api_error(422, "screening_invalid_strategy", "Unknown or disabled screening strategy.")
     if request.market not in strategy.screening.market_scope:
         raise api_error(422, "screening_invalid_market", "Strategy does not support this market.")
@@ -192,6 +202,17 @@ def screening_check(
     )
 
 
+@router.post("/custom-parse")
+def screening_custom_parse(
+    request: ScreeningCustomParseRequest,
+    config: Config = Depends(get_config_dep),
+) -> Dict[str, Any]:
+    return _service(config).parse_custom_strategy(
+        query=request.query,
+        market=request.market,
+    )
+
+
 @router.post("/screen/tasks", status_code=202, response_model=ScreeningScreenAccepted)
 def screening_start_screen_task(
     request: ScreeningScreenRequest,
@@ -201,6 +222,9 @@ def screening_start_screen_task(
 ) -> ScreeningScreenAccepted:
     task_id = uuid.uuid4().hex
     task_queue = get_task_queue()
+    effective_strategy = (request.strategy or "").strip() or (
+        "custom" if request.custom_spec else "dual_low"
+    )
 
     def run_screen() -> Dict[str, Any]:
         task_queue.update_task_progress(
@@ -212,12 +236,16 @@ def screening_start_screen_task(
         def report_progress(progress: int, message: str) -> None:
             task_queue.update_task_progress(task_id, progress, message)
 
+        extra_kwargs: Dict[str, Any] = {}
+        if request.custom_spec:
+            extra_kwargs["custom_spec"] = request.custom_spec
         result = _service(config, db_manager).screen(
-            strategy=request.strategy,
+            strategy=effective_strategy,
             market=request.market,
             max_results=request.max_results,
             selection_seed=request.variant_seed,
             progress_callback=report_progress,
+            **extra_kwargs,
         )
         task_queue.update_task_progress(
             task_id,
@@ -229,7 +257,7 @@ def screening_start_screen_task(
     task = task_queue.submit_background_task(
         run_screen,
         stock_code="screening_screen",
-        stock_name=f"{request.strategy} / {request.market}",
+        stock_name=f"{effective_strategy} / {request.market}",
         report_type="screening_screen",
         message="选股任务已提交",
         task_id=task_id,
@@ -240,7 +268,7 @@ def screening_start_screen_task(
         trace_id=task.trace_id or task.task_id,
         status=task.status.value if isinstance(task.status, QueueTaskStatus) else str(task.status),
         message=task.message or "选股任务已提交",
-        strategy=request.strategy,
+        strategy=effective_strategy,
         market=request.market,
         max_results=request.max_results,
     )
@@ -271,18 +299,25 @@ def screening_screen(
     config: Config = Depends(get_config_dep),
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> Dict[str, Any]:
+    effective_strategy = (request.strategy or "").strip() or (
+        "custom" if request.custom_spec else "dual_low"
+    )
+    extra_kwargs: Dict[str, Any] = {}
+    if request.custom_spec:
+        extra_kwargs["custom_spec"] = request.custom_spec
     return _service(config, db_manager).screen(
-        strategy=request.strategy,
+        strategy=effective_strategy,
         market=request.market,
         max_results=request.max_results,
         selection_seed=request.variant_seed,
+        **extra_kwargs,
     )
 
 
 @router.get("/history")
 def screening_history(
     limit: int = Query(20, ge=1, le=100),
-    strategy: str = Query("", max_length=64),
+    strategy: str = Query("", max_length=128),
     market: str = Query("", max_length=16),
     config: Config = Depends(get_config_dep),
     db_manager: DatabaseManager = Depends(get_database_manager),

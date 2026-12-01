@@ -331,7 +331,7 @@ const ExplanationItems = ({ items, emptyText }: { items?: ScreeningExplanationIt
 const toMessageList = (values: string[] | undefined) =>
   Array.isArray(values) ? values.map((value) => String(value).trim()).filter(Boolean) : [];
 
-const KNOWN_SNAPSHOT_SOURCES = new Set(['tushare', 'sina', 'efinance', 'akshare_em', 'em_datacenter', 'baostock']);
+const KNOWN_SNAPSHOT_SOURCES = new Set(['tushare', 'tencent', 'sina', 'efinance', 'akshare_em', 'em_datacenter', 'baostock']);
 const MAX_MESSAGE_DETAIL_LENGTH = 96;
 
 const truncateMessageDetail = (value: string, maxLength = MAX_MESSAGE_DETAIL_LENGTH) => {
@@ -400,7 +400,77 @@ const formatEnrichmentSummary = (language: UiLanguage, value: string) =>
     .replace(/DSA新闻\s*[:：]\s*/gi, SCREENING_TEXT[language].newsPrefix)
     .replace(/DSA事件\s*[:：]\s*/gi, SCREENING_TEXT[language].eventPrefix);
 
-const formatScreenMessage = (language: UiLanguage, value: string) => {
+const DAILY_FILTER_LABELS_ZH: Record<string, string> = {
+  require_ma_bullish: '均线多头排列',
+  require_price_above_ma20: '收盘站上 MA20',
+  signal_score_min: '趋势信号分',
+  macd_status_whitelist: 'MACD 状态',
+  rsi_status_whitelist: 'RSI 区间',
+  breakout_20d_pct_min: '20日高点突破度',
+  breakout_20d_pct_max: '20日高点突破度',
+  range_20d_pct_max: '20日振幅',
+  volume_ratio_20d_min: '20日量比',
+  volume_ratio_20d_max: '20日量比',
+  body_pct_min: 'K线实体涨幅',
+  body_pct_max: 'K线实体涨幅',
+  pullback_to_ma20_pct_min: 'MA20 回踩幅度',
+  pullback_to_ma20_pct_max: 'MA20 回踩幅度',
+  consolidation_days_20d_min: '突破前横盘天数',
+  consolidation_days_20d_max: '突破前横盘天数',
+  change_60d_min: '60日涨跌幅',
+  change_60d_max: '60日涨跌幅',
+  volatility_20d_pct_min: '20日波动率',
+  volatility_20d_pct_max: '20日波动率',
+  max_drawdown_20d_pct_min: '20日最大回撤',
+  max_drawdown_20d_pct_max: '20日最大回撤',
+  atr_20_pct_min: '20日 ATR',
+  atr_20_pct_max: '20日 ATR',
+};
+
+const formatDailyRejectionMessage = (language: UiLanguage, detail: string) => {
+  const parts = detail
+    .split(';')
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .map((item) => {
+      const m = item.match(/^([a-z0-9_]+)\s+removed\s+(\d+)\s+\((\d+)->(\d+)\)$/i);
+      if (!m) {
+        return item;
+      }
+      if (language === 'zh') {
+        const label = DAILY_FILTER_LABELS_ZH[m[1]] || m[1];
+        return `${label} 淘汰 ${m[2]} 只（${m[3]}→${m[4]}）`;
+      }
+      return `${m[1]} removed ${m[2]} (${m[3]}→${m[4]})`;
+    });
+  if (parts.length === 0) {
+    return '';
+  }
+  return language === 'zh'
+    ? `日线硬过滤淘汰明细：${parts.join('；')}`
+    : `Daily hard-filter rejections: ${parts.join('; ')}`;
+};
+
+const formatScreenMessage = (language: UiLanguage, value: string, options?: { showDailyRejections?: boolean }) => {
+  if (/^No candidates after daily hard filter$/i.test(value)) {
+    return language === 'zh'
+      ? '日线形态与技术面过滤后暂无满足条件的候选。'
+      : 'No candidates remained after daily technical hard filters.';
+  }
+  const alignedMatch = value.match(
+    /^Daily K-line aligned to stale snapshot trade date (\d{4}-\d{2}-\d{2})(?:\s*\((\d+)\s+candidates\))?$/i,
+  );
+  if (alignedMatch) {
+    return language === 'zh'
+      ? `已将日线技术指标对齐至缓存快照交易日（${alignedMatch[1]}）。`
+      : `Daily technical features were aligned to cached snapshot trade date (${alignedMatch[1]}).`;
+  }
+  if (options?.showDailyRejections) {
+    const rejMatch = value.match(/^Daily hard-filter rejections:\s*(.+)$/i);
+    if (rejMatch) {
+      return formatDailyRejectionMessage(language, rejMatch[1]);
+    }
+  }
   if (/^DSA provider context applied \d+ of \d+ candidates/i.test(value)) {
     return '';
   }
@@ -460,13 +530,14 @@ const getScreenMessages = (language: UiLanguage, meta: ScreeningScreenResponse |
   }
   const messages: string[] = [];
   const seen = new Set<string>();
+  const zeroAfterFilter = Number(meta.afterFilterCount ?? -1) === 0;
   [...toMessageList(meta.warnings), ...toMessageList(meta.sourceErrors), ...toMessageList(meta.llmParseErrors)].forEach(
     (value) => {
       const key = normalizeScreenMessageKey(language, value);
       if (seen.has(key)) {
         return;
       }
-      const message = formatScreenMessage(language, value);
+      const message = formatScreenMessage(language, value, { showDailyRejections: zeroAfterFilter });
       if (!message) {
         return;
       }

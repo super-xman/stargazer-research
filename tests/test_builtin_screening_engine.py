@@ -852,3 +852,187 @@ def test_fresh_snapshot_cache_reuses_fallback_from_same_source_chain(tmp_path, m
     assert second.attrs["snapshot_source"] == "last_good_cache"
     assert second.attrs["last_good_snapshot_source"] == "sina"
     assert second.attrs["fallback_used"] is False
+
+
+def test_tencent_snapshot_uses_timeout_wrapper(monkeypatch) -> None:
+    expected = pd.DataFrame([{"code": "600519", "price": 1480.0}])
+    captured: dict[str, object] = {}
+
+    def fake_wrapper(fetcher, *, source: str) -> pd.DataFrame:
+        captured["fetcher"] = fetcher
+        captured["source"] = source
+        return expected
+
+    monkeypatch.setattr(screening_snapshot, "_call_snapshot_wrapper", fake_wrapper)
+    monkeypatch.setattr(screening_snapshot, "_fetch_tencent", lambda: expected)
+
+    result = screening_snapshot.fetch_cn_snapshot("tencent")
+
+    assert result is expected
+    assert captured["source"] == "tencent"
+    assert captured["fetcher"] is screening_snapshot._fetch_tencent
+
+
+def test_tencent_snapshot_parses_fields_units_and_trade_date(monkeypatch) -> None:
+    fields = [""] * 55
+    fields[1] = "贵州茅台"
+    fields[2] = "600519"
+    fields[3] = "1481.06"
+    fields[30] = "20261201161436"
+    fields[32] = "1.06"
+    fields[37] = "567988"
+    fields[38] = "0.31"
+    fields[39] = "22.53"
+    fields[44] = "18514.46"
+    fields[45] = "18514.46"
+    fields[46] = "6.83"
+    fields[49] = "0.92"
+    payload = f'v_sh600519="{"~".join(fields)}";\n'
+
+    class _FakeResp:
+        text = payload
+        encoding = "gbk"
+
+        def raise_for_status(self) -> None:
+            return None
+
+    monkeypatch.setattr(screening_snapshot, "_load_cn_tencent_symbols", lambda: ["sh600519"])
+    monkeypatch.setattr(screening_snapshot.requests, "get", lambda *args, **kwargs: _FakeResp())
+
+    df = screening_snapshot._fetch_tencent()
+
+    assert len(df) == 1
+    assert df.attrs["snapshot_source"] == "tencent"
+    assert df.attrs["snapshot_trade_date"] == "2026-12-01"
+    row = df.iloc[0]
+    assert row["code"] == "600519"
+    assert row["name"] == "贵州茅台"
+    assert row["price"] == 1481.06
+    assert row["change_pct"] == 1.06
+    assert row["amount"] == 567988 * 10000.0
+    assert row["turnover_rate"] == 0.31
+    assert row["pe_ratio"] == 22.53
+    assert row["pb_ratio"] == 6.83
+    assert row["volume_ratio"] == 0.92
+    assert row["circ_mv"] == 18514.46 * 1e8
+    assert row["total_mv"] == 18514.46 * 1e8
+
+
+def test_stale_snapshot_aligns_daily_kline_features_to_snapshot_trade_date(
+    tmp_path, monkeypatch
+) -> None:
+    cache_path = tmp_path / "snapshot.last_good.json"
+    cached_df = pd.DataFrame(
+        [
+            {
+                "code": "301557",
+                "name": "Breakout Demo",
+                "price": 11.2,
+                "change_pct": 5.0,
+                "amount": 300_000_000.0,
+                "turnover_rate": 6.0,
+                "volume_ratio": 2.5,
+            }
+        ]
+    )
+    cached_df.attrs["snapshot_source"] = "tencent"
+    cached_df.attrs["snapshot_trade_date"] = "2026-11-30"
+    screening_snapshot._write_last_good_snapshot(cache_path, cached_df, source_priority=["tencent"])
+
+    # Build daily history: 25 days up to 2026-11-30 with clean consolidation + breakout on 2026-11-30,
+    # followed by a 2026-12-01 pullback bar that would fail price_above_ma20 & breakout if unaligned.
+    dates = pd.bdate_range("2026-10-20", periods=30)
+    rows = []
+    for idx, dt in enumerate(dates):
+        day = dt.strftime("%Y-%m-%d")
+        if day < "2026-11-30":
+            rows.append(
+                {
+                    "date": day,
+                    "open": 10.0,
+                    "high": 10.4,
+                    "low": 9.8,
+                    "close": 10.2,
+                    "volume": 1000.0,
+                }
+            )
+        elif day == "2026-11-30":
+            rows.append(
+                {
+                    "date": day,
+                    "open": 10.2,
+                    "high": 11.3,
+                    "low": 10.2,
+                    "close": 11.2,
+                    "volume": 3000.0,
+                }
+            )
+    rows.append(
+        {
+            "date": "2026-12-01",
+            "open": 10.8,
+            "high": 10.9,
+            "low": 9.5,
+            "close": 9.6,
+            "volume": 1200.0,
+        }
+    )
+    hist_df = pd.DataFrame(rows)
+    hist_df.attrs["daily_source"] = "tencent"
+
+    monkeypatch.setattr(
+        screening_snapshot,
+        "fetch_cn_snapshot",
+        lambda _source: (_ for _ in ()).throw(RuntimeError("network down")),
+    )
+
+    strategy = Strategy(
+        name="stale_align_demo",
+        display_name="Stale Align Demo",
+        description="demo",
+        screening=ScreeningConfig(
+            enabled=True,
+            market_scope=["cn"],
+            hard_filters=HardFilterConfig(
+                exclude_st=True,
+                amount_min=100_000_000.0,
+                require_price_above_ma20=True,
+                breakout_20d_pct_min=0.0,
+                consolidation_days_20d_min=8,
+            ),
+            factor_weights={"momentum": 1.0},
+            max_output=3,
+        ),
+    )
+    monkeypatch.setattr(
+        screening_pipeline,
+        "load_all_strategies",
+        lambda _dir: {"stale_align_demo": strategy},
+    )
+
+    config = ScreeningRuntimeConfig(
+        strategies_dir=SCREENING_ROOT / "strategies",
+        snapshot_source_priority=["tencent"],
+        fallback_snapshot_path=cache_path,
+        snapshot_cache_ttl_seconds=0.0,
+        daily_enrich_enabled=True,
+        post_analyzers=[],
+        risk_enabled=False,
+        portfolio_diversity_enabled=False,
+    )
+
+    result = screening_pipeline.screen(
+        "stale_align_demo",
+        use_llm=False,
+        config=config,
+        daily_history_fetcher=lambda *args, **kwargs: hist_df.copy(),
+    )
+
+    assert result.snapshot_source == "last_good_cache"
+    assert result.after_filter_count == 1
+    assert len(result.picks) == 1
+    assert result.picks[0].code == "301557"
+    assert any(
+        "Daily K-line aligned to stale snapshot trade date 2026-11-30" in item
+        for item in result.degradation
+    )

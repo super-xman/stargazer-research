@@ -766,12 +766,14 @@ def get_task_list(
     stats = task_queue.get_task_stats()
     
     # 转换为 Schema
+    from src.data.stock_index_loader import get_index_stock_name
+
     task_infos = [
         TaskInfo(
             task_id=t.task_id,
             trace_id=_get_task_trace_id(t),
             stock_code=t.stock_code,
-            stock_name=t.stock_name,
+            stock_name=t.stock_name or get_index_stock_name(t.stock_code),
             status=t.status.value,
             progress=t.progress,
             message=t.message,
@@ -795,6 +797,46 @@ def get_task_list(
         pending=stats["pending"],
         processing=stats["processing"],
         tasks=task_infos,
+    )
+
+
+@router.post(
+    "/tasks/{task_id}/cancel",
+    response_model=TaskInfo,
+    responses={
+        200: {"description": "任务已取消", "model": TaskInfo},
+        404: {"description": "任务不存在", "model": ErrorResponse},
+    },
+    summary="取消进行中的分析任务",
+    description="取消排队中或正在执行的异步分析任务，并释放同股票同策略去重锁。",
+)
+def cancel_analysis_task(task_id: str) -> TaskInfo:
+    task_queue = get_task_queue()
+    cancelled = task_queue.cancel_task(task_id)
+    if cancelled is None:
+        raise api_error(404, "not_found", f"任务 {task_id} 不存在或已过期")
+
+    from src.data.stock_index_loader import get_index_stock_name
+
+    return TaskInfo(
+        task_id=cancelled.task_id,
+        trace_id=_get_task_trace_id(cancelled),
+        stock_code=cancelled.stock_code,
+        stock_name=cancelled.stock_name or get_index_stock_name(cancelled.stock_code),
+        status=cancelled.status.value,
+        progress=cancelled.progress,
+        message=cancelled.message,
+        report_type=cancelled.report_type,
+        created_at=cancelled.created_at.isoformat(),
+        started_at=cancelled.started_at.isoformat() if cancelled.started_at else None,
+        completed_at=cancelled.completed_at.isoformat() if cancelled.completed_at else None,
+        error=cancelled.error,
+        original_query=cancelled.original_query,
+        selection_source=cancelled.selection_source,
+        analysis_phase=cancelled.analysis_phase,
+        skills=getattr(cancelled, "skills", None),
+        region=cancelled.region,
+        asset_type=_task_asset_type(cancelled),
     )
 
 

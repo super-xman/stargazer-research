@@ -857,6 +857,28 @@ class TestStorage(unittest.TestCase):
         self.assertIn(DatabaseManager._parse_sniper_value("1.55-1.56(MA5/M20支撑)"), [1.55, 1.56])
         self.assertIn(DatabaseManager._parse_sniper_value("1.49-1.50(MA60附近企稳)"), [1.49, 1.50])
 
+        # 8. 回归：明确表示“暂不设买入/暂不给出”的否定句不应误提取后续压力位数字
+        self.assertIsNone(
+            DatabaseManager._parse_sniper_value(
+                "理想入场位：暂不给出。需日线收盘站稳26.67（MA5）并缩量回踩不破25.38后，方可在25.80-26.20区间考虑轻仓试探"
+            )
+        )
+        self.assertIsNone(
+            DatabaseManager._parse_sniper_value(
+                "暂不设买入位；需站回MA5（26.67元）且放量站稳后再评估"
+            )
+        )
+        self.assertIsNone(
+            DatabaseManager._parse_sniper_value(
+                "理想入场位：暂不设买入，待价格站回26.67元（MA5）并放量确认后再评估"
+            )
+        )
+        self.assertIsNone(
+            DatabaseManager._parse_sniper_value(
+                "No buy point currently; wait for 26.67 breakout"
+            )
+        )
+
     def test_get_chat_sessions_prefix_is_scoped_by_colon_boundary(self):
         DatabaseManager.reset_instance()
         db = DatabaseManager(db_url="sqlite:///:memory:")

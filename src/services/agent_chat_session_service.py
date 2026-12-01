@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
+import re
 from typing import Any, Dict, List, Optional
 
 from src.agent.factory import normalize_requested_skill_ids
@@ -14,6 +16,52 @@ from src.agent.chat_object_decision import decide_chat_object, validate_chat_ide
 from src.data.stock_index_loader import get_chat_stock_lookup
 from src.services.stock_list_parser import IndexRegistry, _index_entry_from_row
 from src.storage import ChatSessionStateConflict, DatabaseManager
+
+
+_PORTFOLIO_SCOPE_HINT_PATTERN = re.compile(
+    r"持仓|仓位|组合|调仓|portfolio|holdings?",
+    re.IGNORECASE,
+)
+
+
+def _active_portfolio_stock_identities(
+    db: DatabaseManager,
+    registry: IndexRegistry,
+) -> List[StockIdentity]:
+    """Return typed identities for currently held portfolio stocks (local DB only)."""
+    try:
+        from src.repositories.portfolio_repo import PortfolioRepository
+
+        repo = PortfolioRepository(db_manager=db)
+        accounts = repo.list_accounts(include_inactive=False)
+        if not accounts:
+            return []
+        today = date.today()
+        net_qty: Dict[str, float] = {}
+        for account in accounts:
+            for trade in repo.list_trades(int(account.id), today):
+                sym = str(getattr(trade, "symbol", "") or "").strip()
+                if not sym:
+                    continue
+                qty = float(getattr(trade, "quantity", 0.0) or 0.0)
+                side = str(getattr(trade, "side", "") or "").strip().lower()
+                if side == "buy":
+                    net_qty[sym] = net_qty.get(sym, 0.0) + qty
+                elif side == "sell":
+                    net_qty[sym] = net_qty.get(sym, 0.0) - qty
+        identities: List[StockIdentity] = []
+        for sym, qty in net_qty.items():
+            if qty <= 1e-9:
+                continue
+            try:
+                identity = StockIdentity.from_code(sym, registry)
+            except ValueError:
+                continue
+            if identity not in identities:
+                identities.append(identity)
+        return identities
+    except Exception:
+        return []
 
 
 def _stock_lookup() -> tuple[IndexRegistry, dict]:
@@ -229,6 +277,12 @@ class AgentChatSessionService:
             allowed.append(_identity(active))
         if compare and clarification is None:
             allowed.extend(item for item in decision.participants if item not in allowed)
+        if active is None and not compare and clarification is None and _PORTFOLIO_SCOPE_HINT_PATTERN.search(message or ""):
+            allowed.extend(
+                item
+                for item in _active_portfolio_stock_identities(self.db, registry)
+                if item not in allowed
+            )
         scope = StockScope(expected_stock_code=active["stock_code"] if active else "",
                            allowed_stock_codes={item.stock_code for item in allowed},
                            mode="compare" if compare else "switch" if confirm else "maintain",

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import math
 import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -277,6 +278,13 @@ def assign_stock_roles(scored_rows: list[dict[str, Any] | HotspotStock]) -> list
 
     top_score = stocks[0].hot_stock_score
     for idx, stock in enumerate(stocks):
+        has_live_quote = any(
+            value is not None
+            for value in (stock.change_pct, stock.amount, stock.turnover_rate, stock.volume_ratio)
+        )
+        if not has_live_quote and stock.hot_stock_score <= 35.0:
+            stock.role = stock.role or "概念股"
+            continue
         change = stock.change_pct or 0.0
         if idx == 0 and stock.hot_stock_score >= 70:
             role = "核心龙头"
@@ -380,15 +388,44 @@ def discover_hotspots(
         ))
 
     ranked = sorted(summaries, key=_hotspot_sort_key, reverse=True)[:max(int(top), 0)]
-    for summary in ranked:
-        provider_obj = next((obj for label, obj in provider_chain if label == provider_used), None)
-        stocks = _load_scored_constituents(
-            provider_obj,
-            summary.topic,
-            source=summary.source,
-            source_errors=source_errors,
-            provider_label=provider_used,
-        ) if provider_obj is not None else []
+    provider_obj = next((obj for label, obj in provider_chain if label == provider_used), None)
+    if provider_obj is not None and ranked:
+        worker_count = min(4, len(ranked))
+        if worker_count > 1:
+            stocks_by_idx: dict[int, list[HotspotStock]] = {}
+            with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="hotspot-cons") as executor:
+                future_map = {
+                    executor.submit(
+                        _load_scored_constituents,
+                        provider_obj,
+                        summary.topic,
+                        source=summary.source,
+                        source_errors=source_errors,
+                        provider_label=provider_used,
+                    ): idx
+                    for idx, summary in enumerate(ranked)
+                }
+                for future in as_completed(future_map):
+                    idx = future_map[future]
+                    try:
+                        stocks_by_idx[idx] = future.result()
+                    except Exception:
+                        stocks_by_idx[idx] = []
+        else:
+            stocks_by_idx = {
+                0: _load_scored_constituents(
+                    provider_obj,
+                    ranked[0].topic,
+                    source=ranked[0].source,
+                    source_errors=source_errors,
+                    provider_label=provider_used,
+                )
+            }
+    else:
+        stocks_by_idx = {}
+
+    for idx, summary in enumerate(ranked):
+        stocks = stocks_by_idx.get(idx, [])
         summary.sample_stock_count = len(stocks)
         _set_summary_leaders(summary, stocks)
         if not stocks:
@@ -447,41 +484,73 @@ def get_hotspot_detail(
     lookup_topic_used = topic_text
 
     if topic_text:
+        cache_age_hours = _cache_stale_age_hours(fallback_cache_path)
+        has_fresh_cache_match = (
+            fallback_summary is not None
+            and cache_resolution.confidence >= 0.99
+            and bool(fallback_summary.source)
+            and cache_age_hours is not None
+            and cache_age_hours <= 0.25
+        )
         for label, provider_obj in provider_chain:
             provider_used = label or provider_used
             if provider_obj is None:
                 continue
-            board_rows = _load_board_summaries(
-                provider_obj,
-                max_boards=500,
-                source_errors=source_errors,
-                provider_label=label,
-            )
-            provider_resolution = _resolve_topic_from_candidates(
-                topic_text,
-                [
-                    *_topic_candidates_from_board_rows(board_rows, provider_label=label),
-                    *_topic_candidates_from_hotspots(fallback_hotspots, source="cache"),
-                ],
-            )
-            if provider_resolution.candidates:
-                best_resolution = provider_resolution
-            lookup_topic = provider_resolution.canonical_topic or cache_resolution.canonical_topic or topic_text
-            lookup_topic_used = lookup_topic
-            row = _find_board_summary_in_rows(board_rows, lookup_topic)
-            if row:
-                row_heat = _safe_float(row.get("heat_score"))
+            row: Optional[dict[str, Any]] = None
+            if has_fresh_cache_match and fallback_summary is not None:
+                lookup_topic = fallback_summary.canonical_topic or fallback_summary.name or topic_text
+                lookup_topic_used = lookup_topic
                 summary = HotspotSummary(
                     topic=topic_text,
                     name=lookup_topic,
-                    source=row.get("source", ""),
-                    rank=row.get("rank"),
-                    change_pct=row.get("change_pct"),
-                    heat_score=row_heat if row_heat is not None else 50.0,
+                    source=fallback_summary.source,
+                    rank=fallback_summary.rank,
+                    change_pct=fallback_summary.change_pct,
+                    heat_score=fallback_summary.heat_score,
                     canonical_topic=lookup_topic,
-                    aliases=provider_resolution.aliases,
-                    resolver_candidates=provider_resolution.candidates,
+                    aliases=cache_resolution.aliases,
+                    resolver_candidates=cache_resolution.candidates,
                 )
+                lookup_bk = getattr(provider_obj, "_lookup_cached_board_code", None)
+                fetch_boards = getattr(provider_obj, "_fetch_board_names", None)
+                if callable(lookup_bk) and callable(fetch_boards) and not lookup_bk(lookup_topic):
+                    try:
+                        board_fs = "m:90 t:2 f:!50" if summary.source == "industry" else "m:90 t:3 f:!50"
+                        fetch_boards(source_fs=board_fs)
+                    except Exception:
+                        pass
+            else:
+                board_rows = _load_board_summaries(
+                    provider_obj,
+                    max_boards=500,
+                    source_errors=source_errors,
+                    provider_label=label,
+                )
+                provider_resolution = _resolve_topic_from_candidates(
+                    topic_text,
+                    [
+                        *_topic_candidates_from_board_rows(board_rows, provider_label=label),
+                        *_topic_candidates_from_hotspots(fallback_hotspots, source="cache"),
+                    ],
+                )
+                if provider_resolution.candidates:
+                    best_resolution = provider_resolution
+                lookup_topic = provider_resolution.canonical_topic or cache_resolution.canonical_topic or topic_text
+                lookup_topic_used = lookup_topic
+                row = _find_board_summary_in_rows(board_rows, lookup_topic)
+                if row:
+                    row_heat = _safe_float(row.get("heat_score"))
+                    summary = HotspotSummary(
+                        topic=topic_text,
+                        name=lookup_topic,
+                        source=row.get("source", ""),
+                        rank=row.get("rank"),
+                        change_pct=row.get("change_pct"),
+                        heat_score=row_heat if row_heat is not None else 50.0,
+                        canonical_topic=lookup_topic,
+                        aliases=provider_resolution.aliases,
+                        resolver_candidates=provider_resolution.candidates,
+                    )
             source = summary.source or "concept"
             stocks = _load_scored_constituents(
                 provider_obj,
@@ -579,6 +648,8 @@ def get_hotspot_detail(
             stale=summary.stale,
             stale_age_hours=summary.stale_age_hours,
         )
+    if stocks and all(stock.change_pct is None for stock in stocks):
+        _add_missing_fields(summary, ["live_stocks"])
     _finalize_summary_quality(summary, stock_count=len(stocks))
 
     timeline: list[TimelineEvent] = []
@@ -967,6 +1038,12 @@ def _normalize_stock_rows(frame: pd.DataFrame) -> list[HotspotStock]:
         turnover_rate = _safe_float(_row_value(row, ["turnover_rate", "换手率"]))
         volume_ratio = _safe_float(_row_value(row, ["volume_ratio", "量比"]))
         net_inflow = _safe_float(_row_value(row, ["net_inflow", "主力净流入", "主力净流入-净额"]))
+        upstream_score = _safe_float(_row_value(row, ["hot_stock_score"]))
+        upstream_role = _safe_text(_row_value(row, ["role"]))
+        has_live_quote = any(
+            value is not None
+            for value in (change_pct, amount, turnover_rate, volume_ratio, net_inflow)
+        )
         stock = HotspotStock(
             code=code,
             name=_safe_text(_row_value(row, ["name", "名称", "股票名称"])),
@@ -978,8 +1055,14 @@ def _normalize_stock_rows(frame: pd.DataFrame) -> list[HotspotStock]:
             is_limit_up=_safe_bool(_row_value(row, ["is_limit_up", "涨停", "是否涨停"])) or (change_pct or 0) >= 9.8,
             active_days=int(_safe_float(_row_value(row, ["active_days", "连续活跃", "活跃天数"])) or 0),
             evidence_count=int(_safe_float(_row_value(row, ["evidence_count", "证据数", "线索数"])) or 0),
+            role=upstream_role,
         )
-        stock.hot_stock_score = score_hotspot_stock(asdict(stock))
+        if has_live_quote:
+            stock.hot_stock_score = score_hotspot_stock(asdict(stock))
+        elif upstream_score is not None and upstream_score > 0:
+            stock.hot_stock_score = round(upstream_score, 4)
+        else:
+            stock.hot_stock_score = 0.0
         stocks.append(stock)
     return stocks
 

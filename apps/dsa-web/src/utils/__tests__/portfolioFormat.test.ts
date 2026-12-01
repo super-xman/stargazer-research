@@ -1,13 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildFxRefreshFeedback,
+  detectMarketFromStockCode,
   formatBrokerLabel,
+  formatMarketLabel,
   formatMoney,
   formatPositionMoney,
   formatPositionPrice,
   formatSignedPct,
   getCsvCommitVariant,
   getCsvParseVariant,
+  getDefaultCurrencyForMarket,
   getPositionPriceLabel,
 } from '../portfolioFormat';
 import type { PortfolioPositionItem } from '../../types/portfolio';
@@ -77,5 +80,29 @@ describe('portfolioFormat', () => {
       staleCount: 0,
       errorCount: 0,
     })).toMatchObject({ tone: 'success' });
+  });
+
+  it('auto-detects market and default currency from stock code', () => {
+    expect(detectMarketFromStockCode('601166')).toBe('cn');
+    expect(detectMarketFromStockCode('sh601166')).toBe('cn');
+    expect(detectMarketFromStockCode('01810')).toBe('hk');
+    expect(detectMarketFromStockCode('hk09988')).toBe('hk');
+    expect(detectMarketFromStockCode('AAPL')).toBe('us');
+    expect(detectMarketFromStockCode('7203.T')).toBe('jp');
+    expect(detectMarketFromStockCode('005930.KS')).toBe('kr');
+    expect(detectMarketFromStockCode('2330.TW')).toBe('tw');
+    expect(detectMarketFromStockCode('')).toBeNull();
+
+    expect(getDefaultCurrencyForMarket('cn')).toBe('CNY');
+    expect(getDefaultCurrencyForMarket('hk')).toBe('HKD');
+    expect(getDefaultCurrencyForMarket('us')).toBe('USD');
+    expect(getDefaultCurrencyForMarket('jp')).toBe('JPY');
+    expect(getDefaultCurrencyForMarket('kr')).toBe('KRW');
+    expect(getDefaultCurrencyForMarket('tw')).toBe('TWD');
+    expect(getDefaultCurrencyForMarket(null)).toBe('CNY');
+
+    expect(formatMarketLabel('cn', 'zh')).toBe('A股');
+    expect(formatMarketLabel('hk', 'zh')).toBe('港股');
+    expect(formatMarketLabel('us', 'en')).toBe('US');
   });
 });

@@ -10,6 +10,24 @@ from typing import Any, Dict, Optional
 
 SNIPER_KEYS = ("ideal_buy", "secondary_buy", "stop_loss", "take_profit")
 
+_NO_SNIPER_PRICE_RE = re.compile(
+    r"^(?:(?:理想|次优|保守|持仓)?(?:买入|入场|买点|建仓|止损|止盈|目标)(?:点|位|价)?\s*[：:]\s*)?"
+    r"(?:"
+    r"暂不(?:设|给出|建议|提供|安排|考虑|介入|买入|入场|加仓)"
+    r"|不(?:设|给出|建议|宜|适合)(?:买入|入场|建仓|加仓|买点)"
+    r"|无(?:有效|理想|合适)?(?:买入|入场|买点)"
+    r"|观望不买"
+    r"|空仓观望"
+    r"|暂不参与"
+    r"|no\s+(?:buy|entry)(?:\s+(?:point|price|level))?"
+    r"|do\s+not\s+buy"
+    r"|not\s+(?:recommended|advised)\s+to\s+buy"
+    r"|none\b"
+    r"|n/a\b"
+    r")",
+    re.IGNORECASE,
+)
+
 
 def parse_sniper_value(value: Any) -> Optional[float]:
     """Parse a sniper point value from report text into a positive price."""
@@ -22,6 +40,8 @@ def parse_sniper_value(value: Any) -> Optional[float]:
 
     text = str(value).replace(",", "").replace("，", "").strip()
     if not text or text in {"-", "—", "N/A"}:
+        return None
+    if _NO_SNIPER_PRICE_RE.match(text):
         return None
 
     try:

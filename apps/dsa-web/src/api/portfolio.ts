@@ -17,7 +17,12 @@ import type {
   PortfolioImportCommitResponse,
   PortfolioImportParseResponse,
   PortfolioPositionAnalysisRequest,
+  PortfolioPositionBatchUpsertRequest,
+  PortfolioPositionBatchUpsertResponse,
+  PortfolioPositionUpsertRequest,
+  PortfolioPositionUpsertResponse,
   PortfolioRiskResponse,
+  PortfolioScreenshotParseResponse,
   PortfolioSnapshotResponse,
   PortfolioTradeCreateRequest,
   PortfolioTradeListResponse,
@@ -146,6 +151,58 @@ export const portfolioApi = {
       },
     );
     return toCamelCase<TaskAccepted>(response.data);
+  },
+
+  async upsertPosition(payload: PortfolioPositionUpsertRequest): Promise<PortfolioPositionUpsertResponse> {
+    const response = await apiClient.post<Record<string, unknown>>('/api/v1/portfolio/positions', {
+      symbol: payload.symbol,
+      quantity: payload.quantity,
+      avg_cost: payload.avgCost,
+      currency: payload.currency,
+      market: payload.market,
+      account_id: payload.accountId,
+    });
+    return toCamelCase<PortfolioPositionUpsertResponse>(response.data);
+  },
+
+  async upsertPositionsBatch(
+    payload: PortfolioPositionBatchUpsertRequest,
+  ): Promise<PortfolioPositionBatchUpsertResponse> {
+    const response = await apiClient.post<Record<string, unknown>>('/api/v1/portfolio/positions/batch', {
+      account_id: payload.accountId,
+      items: payload.items.map((item) => ({
+        symbol: item.symbol,
+        quantity: item.quantity,
+        avg_cost: item.avgCost,
+        currency: item.currency,
+        market: item.market,
+      })),
+    });
+    return toCamelCase<PortfolioPositionBatchUpsertResponse>(response.data);
+  },
+
+  async deletePosition(symbol: string, accountId?: number): Promise<PortfolioDeleteResponse> {
+    const response = await apiClient.delete<Record<string, unknown>>(
+      `/api/v1/portfolio/positions/${encodeURIComponent(symbol)}`,
+      {
+        params: accountId != null ? { account_id: accountId } : undefined,
+      },
+    );
+    return toCamelCase<PortfolioDeleteResponse>(response.data);
+  },
+
+  async parseScreenshotImport(file: File): Promise<PortfolioScreenshotParseResponse> {
+    const formData = new FormData();
+    formData.append('file', file);
+    const response = await apiClient.post<Record<string, unknown>>(
+      '/api/v1/portfolio/imports/screenshot/parse',
+      formData,
+      {
+        headers: { 'Content-Type': 'multipart/form-data' },
+        timeout: 90000,
+      },
+    );
+    return toCamelCase<PortfolioScreenshotParseResponse>(response.data);
   },
 
   async getRisk(query: SnapshotQuery = {}): Promise<PortfolioRiskResponse> {

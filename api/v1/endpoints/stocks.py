@@ -27,7 +27,10 @@ from api.v1.schemas.stocks import (
     StockHistoryResponse,
     StockProfileResponse,
     StockQuote,
+    StockSearchItem,
+    StockSearchResponse,
 )
+from src.data.stock_index_loader import search_stocks
 from api.v1.schemas.history import WatchlistRequest, WatchlistResponse
 from api.v1.schemas.common import ErrorResponse
 from data_provider.us_index_mapping import normalize_us_hyphen_symbol
@@ -100,6 +103,35 @@ def _validate_stock_code(code: str, *, allow_watchlist_aliases: bool = False) ->
             "message": f"'{stripped}' 不是合法的股票代码格式",
         },
     )
+
+
+@router.get(
+    "/search",
+    response_model=StockSearchResponse,
+    responses={
+        200: {"description": "Matched stocks by code, name, alias, or pinyin"},
+        500: {"description": "Server error", "model": ErrorResponse},
+    },
+    summary="Search stocks by code or name",
+    description="Search global stocks/ETFs/indices by code, name, alias, or pinyin.",
+)
+def search_stocks_endpoint(
+    q: str = Query(..., min_length=1, max_length=64, description="Stock code, name, or pinyin query"),
+    limit: int = Query(8, ge=1, le=30, description="Max results"),
+) -> StockSearchResponse:
+    try:
+        matches = search_stocks(q, limit=limit)
+        return StockSearchResponse(
+            query=q.strip(),
+            total=len(matches),
+            items=[StockSearchItem(**item) for item in matches],
+        )
+    except Exception as exc:
+        logger.error("Stock search failed for query=%s: %s", q, exc, exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail={"error": "internal_error", "message": f"搜索股票失败: {exc}"},
+        )
 
 
 @router.post(

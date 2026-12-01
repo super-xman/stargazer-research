@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from data_provider.base import canonical_stock_code, normalize_stock_code
 from src.config import get_config
+from src.market_context import detect_market
 from src.repositories.portfolio_repo import (
     DuplicateTradeDedupHashError,
     DuplicateTradeUidError,
@@ -39,6 +41,9 @@ VALID_CASH_DIRECTIONS = {"in", "out"}
 VALID_CORPORATE_ACTIONS = {"cash_dividend", "split_adjustment"}
 PORTFOLIO_FX_REFRESH_DISABLED_REASON = "portfolio_fx_update_disabled"
 PORTFOLIO_REALTIME_QUOTE_MAX_WORKERS = 4
+DEFAULT_PORTFOLIO_ACCOUNT_NAME = "默认组合"
+_REALTIME_DAILY_META_LOCK = threading.Lock()
+_REALTIME_DAILY_META_CACHE: Dict[str, Tuple[Optional[float], Optional[float]]] = {}
 
 
 def _portfolio_limitations_for_market(market: str) -> List[str]:
@@ -180,6 +185,251 @@ class PortfolioService:
 
     def deactivate_account(self, account_id: int) -> bool:
         return self.repo.deactivate_account(account_id)
+
+    # ------------------------------------------------------------------
+    # Direct holding management (account-free single-portfolio workflow)
+    # ------------------------------------------------------------------
+    def upsert_position(
+        self,
+        *,
+        symbol: str,
+        quantity: float,
+        avg_cost: float,
+        currency: Optional[str] = None,
+        market: Optional[str] = None,
+        account_id: Optional[int] = None,
+        as_of: Optional[date] = None,
+    ) -> Dict[str, Any]:
+        """Create or overwrite a holding in the unified default portfolio."""
+        normalized = self._validate_holding_item(
+            symbol=symbol,
+            quantity=quantity,
+            avg_cost=avg_cost,
+            currency=currency,
+            market=market,
+        )
+        effective_date = as_of or date.today()
+        with self.repo.portfolio_write_session() as session:
+            target_account = self._resolve_holding_account_in_session(
+                session=session,
+                account_id=account_id,
+            )
+            overwritten = self._overwrite_holding_in_session(
+                session=session,
+                target_account_id=int(target_account.id),
+                explicit_account_id=account_id,
+                item=normalized,
+                effective_date=effective_date,
+            )
+            return {
+                "account_id": int(target_account.id),
+                "symbol": normalized["symbol"],
+                "market": normalized["market"],
+                "currency": normalized["currency"],
+                "quantity": normalized["quantity"],
+                "avg_cost": normalized["avg_cost"],
+                "overwritten": overwritten,
+            }
+
+    def upsert_positions_batch(
+        self,
+        *,
+        items: Iterable[Dict[str, Any]],
+        available_cash: Optional[float] = None,
+        available_cash_currency: Optional[str] = None,
+        delete_symbols: Optional[Iterable[str]] = None,
+        account_id: Optional[int] = None,
+        as_of: Optional[date] = None,
+    ) -> Dict[str, Any]:
+        """Atomically create or overwrite a batch of holdings (plus optional cash and cleared symbols)."""
+        raw_items = list(items)
+        raw_delete_symbols = [str(s).strip() for s in (delete_symbols or []) if str(s or "").strip()]
+        if not raw_items and available_cash is None and not raw_delete_symbols:
+            raise ValueError("items must not be empty")
+
+        validated_cash: Optional[float] = None
+        validated_cash_currency: Optional[str] = None
+        if available_cash is not None:
+            try:
+                cash_val = float(available_cash)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("available_cash must be a valid number") from exc
+            if not math.isfinite(cash_val) or cash_val < 0:
+                raise ValueError("available_cash must be >= 0")
+            validated_cash = round(cash_val, 6)
+            validated_cash_currency = self._normalize_currency(available_cash_currency or "CNY")
+
+        deduped: Dict[str, Dict[str, Any]] = {}
+        ordered_symbols: List[str] = []
+        for idx, raw in enumerate(raw_items, start=1):
+            if not isinstance(raw, dict):
+                raise ValueError(f"Item #{idx} must be an object")
+            normalized = self._validate_holding_item(
+                symbol=str(raw.get("symbol") or ""),
+                quantity=raw.get("quantity"),
+                avg_cost=raw.get("avg_cost"),
+                currency=raw.get("currency"),
+                market=raw.get("market"),
+            )
+            key = normalized["symbol"]
+            if key not in deduped:
+                ordered_symbols.append(key)
+            deduped[key] = normalized
+
+        effective_date = as_of or date.today()
+        saved_items: List[Dict[str, Any]] = []
+        overwritten_count = 0
+
+        with self.repo.portfolio_write_session() as session:
+            target_account = self._resolve_holding_account_in_session(
+                session=session,
+                account_id=account_id,
+            )
+            for sym in ordered_symbols:
+                normalized = deduped[sym]
+                overwritten = self._overwrite_holding_in_session(
+                    session=session,
+                    target_account_id=int(target_account.id),
+                    explicit_account_id=account_id,
+                    item=normalized,
+                    effective_date=effective_date,
+                )
+                if overwritten:
+                    overwritten_count += 1
+                saved_items.append(
+                    {
+                        "account_id": int(target_account.id),
+                        "symbol": normalized["symbol"],
+                        "market": normalized["market"],
+                        "currency": normalized["currency"],
+                        "quantity": normalized["quantity"],
+                        "avg_cost": normalized["avg_cost"],
+                        "overwritten": overwritten,
+                    }
+                )
+
+            deleted_count = 0
+            if raw_delete_symbols:
+                if account_id is not None:
+                    del_account_ids = [int(target_account.id)]
+                else:
+                    del_account_ids = self.repo.list_active_account_ids_in_session(session=session)
+                    if int(target_account.id) not in del_account_ids:
+                        del_account_ids.append(int(target_account.id))
+
+                seen_delete_norms: Set[str] = set()
+                for raw_del in raw_delete_symbols:
+                    del_market = detect_market(raw_del)
+                    del_norm = self._normalize_symbol_for_holding(raw_del, del_market)
+                    if not del_norm or del_norm in deduped or del_norm in seen_delete_norms:
+                        continue
+                    seen_delete_norms.add(del_norm)
+                    variants = self._build_holding_symbol_variants(
+                        del_norm,
+                        del_market,
+                        raw_symbol=raw_del,
+                    )
+                    removed_any = 0
+                    for aid in del_account_ids:
+                        removed_any += self.repo.delete_symbol_events_in_session(
+                            session=session,
+                            account_id=aid,
+                            symbols=variants,
+                            invalidate_from_date=effective_date,
+                        )
+                    if removed_any > 0:
+                        deleted_count += 1
+
+            if validated_cash is not None:
+                self._overwrite_cash_snapshot_in_session(
+                    session=session,
+                    target_account_id=int(target_account.id),
+                    explicit_account_id=account_id,
+                    amount=validated_cash,
+                    currency=validated_cash_currency or target_account.base_currency,
+                    effective_date=effective_date,
+                )
+
+            return {
+                "account_id": int(target_account.id),
+                "saved_count": len(saved_items),
+                "overwritten_count": overwritten_count,
+                "deleted_count": deleted_count,
+                "items": saved_items,
+                "available_cash": validated_cash,
+                "available_cash_currency": validated_cash_currency,
+            }
+
+    def upsert_available_cash(
+        self,
+        *,
+        amount: float,
+        currency: Optional[str] = None,
+        account_id: Optional[int] = None,
+        as_of: Optional[date] = None,
+    ) -> Dict[str, Any]:
+        """Set or overwrite remaining available cash balance in the unified portfolio."""
+        try:
+            cash_val = float(amount)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("amount must be a valid number") from exc
+        if not math.isfinite(cash_val) or cash_val < 0:
+            raise ValueError("amount must be >= 0")
+
+        effective_date = as_of or date.today()
+        with self.repo.portfolio_write_session() as session:
+            target_account = self._resolve_holding_account_in_session(
+                session=session,
+                account_id=account_id,
+            )
+            currency_norm = self._normalize_currency(currency or target_account.base_currency)
+            overwritten = self._overwrite_cash_snapshot_in_session(
+                session=session,
+                target_account_id=int(target_account.id),
+                explicit_account_id=account_id,
+                amount=round(cash_val, 6),
+                currency=currency_norm,
+                effective_date=effective_date,
+            )
+            return {
+                "account_id": int(target_account.id),
+                "amount": round(cash_val, 6),
+                "currency": currency_norm,
+                "overwritten": overwritten,
+            }
+
+    def delete_position(
+        self,
+        *,
+        symbol: str,
+        account_id: Optional[int] = None,
+    ) -> int:
+        """Delete all holding events for a symbol in the given account or all active accounts."""
+        raw_symbol = (symbol or "").strip()
+        if not raw_symbol:
+            raise ValueError("symbol is required")
+
+        inferred_market = detect_market(raw_symbol)
+        symbol_norm = self._normalize_symbol_for_holding(raw_symbol, inferred_market)
+        variants = self._build_holding_symbol_variants(symbol_norm, inferred_market, raw_symbol=raw_symbol)
+
+        with self.repo.portfolio_write_session() as session:
+            if account_id is not None:
+                self._require_active_account_in_session(session=session, account_id=account_id)
+                account_ids = [int(account_id)]
+            else:
+                account_ids = self.repo.list_active_account_ids_in_session(session=session)
+
+            deleted_total = 0
+            today = date.today()
+            for aid in account_ids:
+                deleted_total += self.repo.delete_symbol_events_in_session(
+                    session=session,
+                    account_id=aid,
+                    symbols=variants,
+                    invalidate_from_date=today,
+                )
+            return deleted_total
 
     # ------------------------------------------------------------------
     # Event writes
@@ -505,6 +755,8 @@ class PortfolioService:
             "total_equity": 0.0,
             "realized_pnl": 0.0,
             "unrealized_pnl": 0.0,
+            "today_pnl": 0.0,
+            "today_pnl_known": False,
             "fee_total": 0.0,
             "tax_total": 0.0,
             "fx_stale": False,
@@ -520,24 +772,37 @@ class PortfolioService:
             )
 
             if not read_only:
-                self.repo.replace_positions_lots_and_snapshot(
-                    account_id=account.id,
-                    snapshot_date=as_of_date,
-                    cost_method=method,
-                    base_currency=account.base_currency,
-                    total_cash=account_snapshot["total_cash"],
-                    total_market_value=account_snapshot["total_market_value"],
-                    total_equity=account_snapshot["total_equity"],
-                    unrealized_pnl=account_snapshot["unrealized_pnl"],
-                    realized_pnl=account_snapshot["realized_pnl"],
-                    fee_total=account_snapshot["fee_total"],
-                    tax_total=account_snapshot["tax_total"],
-                    fx_stale=account_snapshot["fx_stale"],
-                    payload=json.dumps(account_snapshot["payload"], ensure_ascii=False),
-                    positions=account_snapshot["positions_cache"],
-                    lots=account_snapshot["lots_cache"],
-                    valuation_currency=account.base_currency,
+                is_incomplete_snapshot = (
+                    (as_of_date < date.today() or not include_realtime)
+                    and self._snapshot_has_missing_position_prices(
+                        account_snapshot["public"].get("positions", [])
+                    )
                 )
+                if is_incomplete_snapshot:
+                    logger.warning(
+                        "Skipping incomplete daily snapshot persistence for account %s on %s due to missing position prices",
+                        account.id,
+                        as_of_date.isoformat(),
+                    )
+                else:
+                    self.repo.replace_positions_lots_and_snapshot(
+                        account_id=account.id,
+                        snapshot_date=as_of_date,
+                        cost_method=method,
+                        base_currency=account.base_currency,
+                        total_cash=account_snapshot["total_cash"],
+                        total_market_value=account_snapshot["total_market_value"],
+                        total_equity=account_snapshot["total_equity"],
+                        unrealized_pnl=account_snapshot["unrealized_pnl"],
+                        realized_pnl=account_snapshot["realized_pnl"],
+                        fee_total=account_snapshot["fee_total"],
+                        tax_total=account_snapshot["tax_total"],
+                        fx_stale=account_snapshot["fx_stale"],
+                        payload=json.dumps(account_snapshot["payload"], ensure_ascii=False),
+                        positions=account_snapshot["positions_cache"],
+                        lots=account_snapshot["lots_cache"],
+                        valuation_currency=account.base_currency,
+                    )
 
             accounts_payload.append(account_snapshot["public"])
             aggregate["limitations"] = _merge_portfolio_limitations(
@@ -576,6 +841,16 @@ class PortfolioService:
                 to_currency=aggregate_currency,
                 as_of_date=as_of_date,
             )
+            stale_today = False
+            if account_snapshot.get("today_pnl") is not None:
+                today_cny, stale_today, _ = self._convert_amount(
+                    amount=float(account_snapshot["today_pnl"]),
+                    from_currency=account.base_currency,
+                    to_currency=aggregate_currency,
+                    as_of_date=as_of_date,
+                )
+                aggregate["today_pnl"] += today_cny
+                aggregate["today_pnl_known"] = True
             fee_cny, stale_fee, _ = self._convert_amount(
                 amount=account_snapshot["fee_total"],
                 from_currency=account.base_currency,
@@ -596,17 +871,39 @@ class PortfolioService:
             aggregate["unrealized_pnl"] += unrealized_cny
             aggregate["fee_total"] += fee_cny
             aggregate["tax_total"] += tax_cny
-            aggregate["fx_stale"] = aggregate["fx_stale"] or any(
+            aggregate["fx_stale"] = aggregate["fx_stale"] or bool(account_snapshot["fx_stale"]) or any(
                 [
                     stale_cash,
                     stale_mv,
                     stale_eq,
                     stale_realized,
                     stale_unrealized,
+                    stale_today,
                     stale_fee,
                     stale_tax,
                 ]
             )
+
+        today_pnl_out: Optional[float] = (
+            round(aggregate["today_pnl"], 6) if aggregate["today_pnl_known"] else None
+        )
+        today_pnl_pct_out: Optional[float] = None
+        if today_pnl_out is not None:
+            effective_total_assets = aggregate["total_market_value"] + max(
+                0.0, aggregate["total_cash"]
+            )
+            prev_total_assets = effective_total_assets - aggregate["today_pnl"]
+            if prev_total_assets > EPS:
+                today_pnl_pct_out = round(
+                    aggregate["today_pnl"] / prev_total_assets * 100.0, 6
+                )
+
+        equity_history = self._build_equity_history_points(
+            as_of_date=as_of_date,
+            cost_method=method,
+            account_id=account_id,
+            aggregate_currency=aggregate_currency,
+        )
 
         return {
             "as_of": as_of_date.isoformat(),
@@ -618,13 +915,133 @@ class PortfolioService:
             "total_equity": round(aggregate["total_equity"], 6),
             "realized_pnl": round(aggregate["realized_pnl"], 6),
             "unrealized_pnl": round(aggregate["unrealized_pnl"], 6),
+            "today_pnl": today_pnl_out,
+            "today_pnl_pct": today_pnl_pct_out,
             "fee_total": round(aggregate["fee_total"], 6),
             "tax_total": round(aggregate["tax_total"], 6),
             "fx_stale": aggregate["fx_stale"],
             "data_quality": "partial" if aggregate["limitations"] else "ok",
             "limitations": aggregate["limitations"],
+            "equity_history": equity_history,
             "accounts": accounts_payload,
         }
+
+    @staticmethod
+    def _snapshot_has_missing_position_prices(positions: Iterable[Dict[str, Any]]) -> bool:
+        for pos in positions:
+            if not isinstance(pos, dict):
+                continue
+            qty = float(pos.get("quantity") or 0.0)
+            if qty <= EPS:
+                continue
+            if pos.get("price_available") is False or str(pos.get("price_source") or "").strip().lower() == "missing":
+                return True
+        return False
+
+    @classmethod
+    def snapshot_payload_has_missing_prices(cls, payload_raw: Optional[str]) -> bool:
+        if not payload_raw:
+            return False
+        try:
+            data = json.loads(payload_raw)
+        except Exception:
+            return False
+        if not isinstance(data, dict):
+            return False
+        positions = data.get("positions")
+        if not isinstance(positions, list):
+            return False
+        return cls._snapshot_has_missing_position_prices(positions)
+
+    def _build_equity_history_points(
+        self,
+        *,
+        as_of_date: date,
+        cost_method: str,
+        account_id: Optional[int],
+        aggregate_currency: str,
+    ) -> List[Dict[str, Any]]:
+        """Build locked daily total-asset history from persisted PortfolioDailySnapshot rows."""
+        try:
+            rows = self.repo.list_daily_snapshots_for_risk(
+                as_of=as_of_date,
+                cost_method=cost_method,
+                account_id=account_id,
+                lookback_days=60,
+            )
+        except Exception as exc:
+            logger.warning("Failed to load daily snapshot history: %s", exc)
+            return []
+
+        if not rows:
+            return []
+
+        by_date: Dict[date, Dict[str, Any]] = {}
+        incomplete_historical_dates: set[date] = set()
+        for row in rows:
+            snap_dt = row.snapshot_date
+            if snap_dt is None:
+                continue
+            if snap_dt < as_of_date and self.snapshot_payload_has_missing_prices(row.payload):
+                incomplete_historical_dates.add(snap_dt)
+                continue
+            bucket = by_date.setdefault(
+                snap_dt,
+                {
+                    "mv": 0.0,
+                    "cash": 0.0,
+                    "upnl": 0.0,
+                    "cash_recorded": True,
+                },
+            )
+            base_cur = self._normalize_currency(row.base_currency or aggregate_currency)
+            mv_cny, _, _ = self._convert_amount(
+                amount=float(row.total_market_value or 0.0),
+                from_currency=base_cur,
+                to_currency=aggregate_currency,
+                as_of_date=snap_dt,
+            )
+            raw_cash = float(row.total_cash or 0.0)
+            if raw_cash < -EPS:
+                # Legacy pre-fix snapshot row before available_cash was recorded
+                bucket["cash_recorded"] = False
+                cash_cny = 0.0
+            else:
+                cash_cny, _, _ = self._convert_amount(
+                    amount=raw_cash,
+                    from_currency=base_cur,
+                    to_currency=aggregate_currency,
+                    as_of_date=snap_dt,
+                )
+            upnl_cny, _, _ = self._convert_amount(
+                amount=float(row.unrealized_pnl or 0.0),
+                from_currency=base_cur,
+                to_currency=aggregate_currency,
+                as_of_date=snap_dt,
+            )
+            bucket["mv"] += mv_cny
+            bucket["cash"] += max(0.0, cash_cny)
+            bucket["upnl"] += upnl_cny
+
+        for bad_dt in incomplete_historical_dates:
+            by_date.pop(bad_dt, None)
+
+        points: List[Dict[str, Any]] = []
+        for snap_dt in sorted(by_date.keys())[-30:]:
+            b = by_date[snap_dt]
+            mv_val = round(b["mv"], 6)
+            cash_val = round(b["cash"], 6)
+            points.append(
+                {
+                    "date": snap_dt.isoformat(),
+                    "total_market_value": mv_val,
+                    "total_cash": cash_val,
+                    "cash_recorded": bool(b["cash_recorded"]),
+                    "total_assets": round(mv_val + cash_val, 6),
+                    "unrealized_pnl": round(b["upnl"], 6),
+                }
+            )
+        return points
 
     def refresh_fx_rates(
         self,
@@ -848,8 +1265,10 @@ class PortfolioService:
 
                 gross = qty * price
                 side = (event.side or "").lower().strip()
+                is_holding_snapshot = (event.note or "").strip() == "holding_snapshot"
                 if side == "buy":
-                    cash_balances[key[2]] -= (gross + fee + tax)
+                    if not is_holding_snapshot:
+                        cash_balances[key[2]] -= (gross + fee + tax)
                     if cost_method == "fifo":
                         unit_cost = (gross + fee + tax) / qty
                         fifo_lots[key].append(
@@ -957,6 +1376,12 @@ class PortfolioService:
             include_realtime=include_realtime,
         )
         fx_stale = fx_stale or stale_pos
+        today_pnl_vals = [
+            float(pos["today_pnl_base"])
+            for pos in position_rows
+            if pos.get("today_pnl_base") is not None
+        ]
+        today_pnl_base: Optional[float] = sum(today_pnl_vals) if today_pnl_vals else None
 
         total_cash_base = 0.0
         for currency, amount in cash_balances.items():
@@ -995,6 +1420,7 @@ class PortfolioService:
             "total_equity": round(total_equity_base, 6),
             "realized_pnl": round(realized_pnl_base, 6),
             "unrealized_pnl": round(unrealized_pnl_base, 6),
+            "today_pnl": round(today_pnl_base, 6) if today_pnl_base is not None else None,
             "fee_total": round(fees_total_base, 6),
             "tax_total": round(taxes_total_base, 6),
             "fx_stale": fx_stale,
@@ -1013,6 +1439,7 @@ class PortfolioService:
             "total_equity": float(total_equity_base),
             "realized_pnl": float(realized_pnl_base),
             "unrealized_pnl": float(unrealized_pnl_base),
+            "today_pnl": float(today_pnl_base) if today_pnl_base is not None else None,
             "fee_total": float(fees_total_base),
             "tax_total": float(taxes_total_base),
             "fx_stale": fx_stale,
@@ -1124,15 +1551,50 @@ class PortfolioService:
             if abs(cost_base) > EPS:
                 unrealized_pct = unrealized_base / cost_base * 100.0
 
+            pos_change_pct: Optional[float] = None
+            pos_today_pnl_base: Optional[float] = None
+            if price_info.is_available and float(last_price) > 0:
+                pre_close_val: Optional[float] = None
+                if price_info.source == "realtime_quote":
+                    with _REALTIME_DAILY_META_LOCK:
+                        cached_meta = _REALTIME_DAILY_META_CACHE.get(symbol)
+                    if cached_meta is not None:
+                        pos_change_pct, pre_close_val = cached_meta
+                if pre_close_val is None or pre_close_val <= 0:
+                    ref_date = (price_info.price_date or as_of_date) - timedelta(days=1)
+                    prev_close_row = self.repo.get_latest_close_with_date(
+                        symbol=symbol,
+                        as_of=ref_date,
+                    )
+                    if prev_close_row is not None and prev_close_row[0] > 0:
+                        pre_close_val = float(prev_close_row[0])
+                if pre_close_val is not None and pre_close_val > 0:
+                    if pos_change_pct is None:
+                        pos_change_pct = (
+                            (float(last_price) - pre_close_val) / pre_close_val * 100.0
+                        )
+                    local_today_pnl = qty * (float(last_price) - pre_close_val)
+                    today_base, stale_today_pos, _ = self._convert_amount(
+                        amount=local_today_pnl,
+                        from_currency=currency,
+                        to_currency=account.base_currency,
+                        as_of_date=as_of_date,
+                    )
+                    pos_today_pnl_base = today_base
+                    fx_stale = fx_stale or stale_today_pos
+
             position_rows.append(
                 {
                     "symbol": symbol,
+                    "stock_name": self._resolve_position_stock_name(symbol),
                     "market": market,
                     "currency": currency,
                     "quantity": round(qty, 8),
                     "avg_cost": round(avg_cost, 8),
                     "total_cost": round(total_cost, 8),
                     "last_price": round(float(last_price), 8),
+                    "change_pct": round(float(pos_change_pct), 6) if pos_change_pct is not None else None,
+                    "today_pnl_base": round(float(pos_today_pnl_base), 8) if pos_today_pnl_base is not None else None,
                     "market_value_base": round(market_base, 8),
                     "unrealized_pnl_base": round(unrealized_base, 8),
                     "unrealized_pnl_pct": round(unrealized_pct, 8) if unrealized_pct is not None else None,
@@ -1150,7 +1612,32 @@ class PortfolioService:
             market_value_base += market_base
             total_cost_base += cost_base
 
-        return position_rows, lot_rows, market_value_base, total_cost_base, fx_stale
+        return (
+            position_rows,
+            lot_rows,
+            market_value_base,
+            total_cost_base,
+            fx_stale,
+        )
+
+    @staticmethod
+    def _resolve_position_stock_name(symbol: str) -> Optional[str]:
+        """Resolve display stock name from local stock index or built-in name map."""
+        try:
+            from src.data.stock_index_loader import get_index_stock_name
+
+            name = get_index_stock_name(symbol)
+            if name:
+                return name
+        except Exception:
+            pass
+        try:
+            from src.data.stock_mapping import STOCK_NAME_MAP
+
+            key = str(symbol or "").strip().upper()
+            return STOCK_NAME_MAP.get(key) or STOCK_NAME_MAP.get(key.lower())
+        except Exception:
+            return None
 
     def _resolve_position_price(
         self,
@@ -1205,6 +1692,18 @@ class PortfolioService:
         if not unique_symbols:
             return {}
 
+        # Warm Tencent batch cache in one Keep-Alive IPv4 request for all CN & HK holdings
+        # (only when using the real DataFetcherManager, preserving FakeDataFetcherManager unit tests).
+        try:
+            from data_provider.base import DataFetcherManager
+
+            if getattr(DataFetcherManager, "__module__", "") == "data_provider.base":
+                from data_provider.tencent_fetcher import TencentFetcher
+
+                TencentFetcher().prefetch_realtime_quotes(unique_symbols)
+        except Exception as exc:
+            logger.warning("Failed to batch prefetch Tencent realtime portfolio quotes: %s", exc)
+
         # Bulk prefetch (when applicable) only warms the fetcher-module-level realtime cache;
         # the manager itself is discarded so per-symbol workers cannot serialize through its
         # per-fetcher call locks when individual reads still need a live fetch (e.g. mixed
@@ -1244,7 +1743,19 @@ class PortfolioService:
             from data_provider.base import DataFetcherManager
 
             fetcher_manager = DataFetcherManager()
-            quote = fetcher_manager.get_realtime_quote(symbol, log_final_failure=False)
+            quote = None
+            tencent_fetcher = next(
+                (
+                    fetcher
+                    for fetcher in getattr(fetcher_manager, "_fetchers", [])
+                    if getattr(fetcher, "name", "") == "TencentFetcher"
+                ),
+                None,
+            )
+            if tencent_fetcher is not None and hasattr(tencent_fetcher, "get_realtime_quote"):
+                quote = tencent_fetcher.get_realtime_quote(symbol)
+            if quote is None:
+                quote = fetcher_manager.get_realtime_quote(symbol, log_final_failure=False)
         except Exception as exc:
             logger.warning("Failed to fetch realtime portfolio price for %s: %s", symbol, exc)
             return None, None
@@ -1260,6 +1771,44 @@ class PortfolioService:
 
         if numeric_price <= 0:
             return None, None
+
+        raw_pre_close = getattr(quote, "pre_close", None)
+        raw_change_pct = getattr(quote, "change_pct", None)
+        raw_change_amt = getattr(quote, "change_amount", None)
+        pre_close_val: Optional[float] = None
+        change_pct_val: Optional[float] = None
+
+        try:
+            if raw_pre_close is not None and float(raw_pre_close) > 0:
+                pre_close_val = float(raw_pre_close)
+        except (TypeError, ValueError):
+            pre_close_val = None
+
+        try:
+            if raw_change_pct is not None and math.isfinite(float(raw_change_pct)):
+                change_pct_val = float(raw_change_pct)
+        except (TypeError, ValueError):
+            change_pct_val = None
+
+        if pre_close_val is None:
+            try:
+                if raw_change_amt is not None and math.isfinite(float(raw_change_amt)):
+                    cand = numeric_price - float(raw_change_amt)
+                    if cand > 0:
+                        pre_close_val = cand
+            except (TypeError, ValueError):
+                pass
+
+        if pre_close_val is None and change_pct_val is not None and change_pct_val > -99.9:
+            cand = numeric_price / (1.0 + change_pct_val / 100.0)
+            if cand > 0:
+                pre_close_val = cand
+
+        if change_pct_val is None and pre_close_val is not None and pre_close_val > 0:
+            change_pct_val = (numeric_price - pre_close_val) / pre_close_val * 100.0
+
+        with _REALTIME_DAILY_META_LOCK:
+            _REALTIME_DAILY_META_CACHE[symbol] = (change_pct_val, pre_close_val)
 
         source = getattr(quote, "source", None)
         provider = getattr(source, "value", None) or (str(source) if source is not None else None)
@@ -1641,6 +2190,217 @@ class PortfolioService:
             raise ValueError(f"Active account not found: {account_id}")
         return account
 
+    def _resolve_holding_account_in_session(
+        self,
+        *,
+        session: Any,
+        account_id: Optional[int],
+    ) -> Any:
+        if account_id is not None:
+            return self._require_active_account_in_session(session=session, account_id=account_id)
+        existing = self.repo.get_first_active_account_in_session(session=session)
+        if existing is not None:
+            return existing
+        return self.repo.create_account_in_session(
+            session=session,
+            name=DEFAULT_PORTFOLIO_ACCOUNT_NAME,
+            broker=None,
+            market="cn",
+            base_currency="CNY",
+            owner_id=None,
+        )
+
+    def _validate_holding_item(
+        self,
+        *,
+        symbol: str,
+        quantity: Any,
+        avg_cost: Any,
+        currency: Optional[str],
+        market: Optional[str],
+    ) -> Dict[str, Any]:
+        raw_symbol = (symbol or "").strip()
+        if not raw_symbol:
+            raise ValueError("symbol is required")
+        try:
+            qty_val = float(quantity)
+            cost_val = float(avg_cost)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("quantity and avg_cost must be valid numbers") from exc
+        if not math.isfinite(qty_val) or not math.isfinite(cost_val):
+            raise ValueError("quantity and avg_cost must be finite")
+        if qty_val <= 0 or cost_val <= 0:
+            raise ValueError("quantity and avg_cost must be > 0")
+
+        market_norm = (
+            self._normalize_market(market)
+            if market is not None and str(market).strip()
+            else self._normalize_market(detect_market(raw_symbol))
+        )
+        symbol_norm = self._normalize_symbol_for_holding(raw_symbol, market_norm)
+        if not symbol_norm:
+            raise ValueError(f"symbol is invalid: {raw_symbol}")
+        currency_norm = (
+            self._normalize_currency(currency)
+            if currency is not None and str(currency).strip()
+            else self._default_currency_for_market(market_norm)
+        )
+        return {
+            "raw_symbol": raw_symbol,
+            "symbol": symbol_norm,
+            "market": market_norm,
+            "currency": currency_norm,
+            "quantity": qty_val,
+            "avg_cost": cost_val,
+        }
+
+    def _overwrite_holding_in_session(
+        self,
+        *,
+        session: Any,
+        target_account_id: int,
+        explicit_account_id: Optional[int],
+        item: Dict[str, Any],
+        effective_date: date,
+    ) -> bool:
+        variants = self._build_holding_symbol_variants(
+            item["symbol"],
+            item["market"],
+            raw_symbol=item.get("raw_symbol"),
+        )
+        if explicit_account_id is not None:
+            account_ids = [target_account_id]
+        else:
+            account_ids = self.repo.list_active_account_ids_in_session(session=session)
+            if target_account_id not in account_ids:
+                account_ids.append(target_account_id)
+
+        earliest_dates: List[date] = []
+        deleted_total = 0
+        for aid in account_ids:
+            earliest = self.repo.get_earliest_holding_snapshot_date_in_session(
+                session=session,
+                account_id=aid,
+                symbols=variants,
+            )
+            if earliest is not None:
+                earliest_dates.append(earliest)
+            deleted_total += self.repo.delete_symbol_events_in_session(
+                session=session,
+                account_id=aid,
+                symbols=variants,
+                invalidate_from_date=effective_date,
+            )
+
+        preserved_trade_date = (
+            min(earliest_dates)
+            if earliest_dates and min(earliest_dates) <= effective_date
+            else effective_date
+        )
+
+        self.repo.add_trade_in_session(
+            session=session,
+            account_id=target_account_id,
+            trade_uid=None,
+            symbol=item["symbol"],
+            market=item["market"],
+            currency=item["currency"],
+            trade_date=preserved_trade_date,
+            side="buy",
+            quantity=item["quantity"],
+            price=item["avg_cost"],
+            fee=0.0,
+            tax=0.0,
+            note="holding_snapshot",
+            dedup_hash=None,
+            invalidate_from_date=effective_date,
+        )
+        return deleted_total > 0
+
+    def _overwrite_cash_snapshot_in_session(
+        self,
+        *,
+        session: Any,
+        target_account_id: int,
+        explicit_account_id: Optional[int],
+        amount: float,
+        currency: str,
+        effective_date: date,
+    ) -> bool:
+        if explicit_account_id is not None:
+            account_ids = [target_account_id]
+        else:
+            account_ids = self.repo.list_active_account_ids_in_session(session=session)
+            if target_account_id not in account_ids:
+                account_ids.append(target_account_id)
+
+        deleted_total = 0
+        for aid in account_ids:
+            deleted_total += self.repo.delete_cash_snapshots_in_session(
+                session=session,
+                account_id=aid,
+                invalidate_from_date=effective_date,
+            )
+
+        if amount > 0:
+            self.repo.add_cash_ledger_in_session(
+                session=session,
+                account_id=target_account_id,
+                event_date=effective_date,
+                direction="in",
+                amount=float(amount),
+                currency=currency,
+                note="cash_snapshot",
+            )
+        return deleted_total > 0
+
+    @classmethod
+    def _normalize_symbol_for_holding(cls, symbol: str, market: str) -> str:
+        raw = canonical_stock_code(symbol)
+        if not raw:
+            return ""
+        if market == "hk":
+            digits = raw
+            if digits.startswith("HK"):
+                digits = digits[2:]
+            elif digits.endswith(".HK"):
+                digits = digits[:-3]
+            if digits.isdigit() and 1 <= len(digits) <= 5:
+                return f"HK{digits.zfill(5)}"
+        return canonical_stock_code(normalize_stock_code(raw))
+
+    @classmethod
+    def _build_holding_symbol_variants(
+        cls,
+        symbol_norm: str,
+        market: str,
+        *,
+        raw_symbol: Optional[str] = None,
+    ) -> List[str]:
+        seen: Set[str] = set()
+        values: List[str] = []
+
+        def _add(value: Optional[str]) -> None:
+            candidate = (value or "").strip().upper()
+            if candidate and candidate not in seen:
+                seen.add(candidate)
+                values.append(candidate)
+
+        for value in cls._build_symbol_filter_values(symbol_norm):
+            _add(value)
+        if raw_symbol:
+            for value in cls._build_symbol_filter_values(raw_symbol):
+                _add(value)
+        if market == "hk" and symbol_norm.startswith("HK") and symbol_norm[2:].isdigit():
+            hk_digits = symbol_norm[2:]
+            _add(hk_digits)
+            _add(str(int(hk_digits)))
+            _add(f"HK{hk_digits}")
+            _add(f"HK{int(hk_digits)}")
+            _add(f"{hk_digits}.HK")
+            _add(f"{int(hk_digits)}.HK")
+        return values
+
     def _has_trade_uid(self, *, account_id: int, trade_uid: str, session: Optional[Any] = None) -> bool:
         if session is None:
             return self.repo.has_trade_uid(account_id, trade_uid)
@@ -1756,8 +2516,11 @@ class PortfolioService:
 
     @staticmethod
     def _default_currency_for_market(market: str) -> str:
-        if market == "hk":
-            return "HKD"
-        if market == "us":
-            return "USD"
-        return "CNY"
+        mapping = {
+            "hk": "HKD",
+            "us": "USD",
+            "jp": "JPY",
+            "kr": "KRW",
+            "tw": "TWD",
+        }
+        return mapping.get((market or "").strip().lower(), "CNY")

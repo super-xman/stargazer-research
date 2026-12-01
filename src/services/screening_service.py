@@ -36,7 +36,10 @@ from src.services.screening import hotspot as screening_hotspot
 from src.services.screening.config import Config as ScreeningPipelineConfig
 from src.services.screening.pipeline import screen as run_screening_pipeline
 from src.services.screening.source_guard import parse_source_timeout_seconds
-from src.services.screening.strategy import list_strategies as load_screening_strategies
+from src.services.screening.strategy import (
+    list_strategies as load_screening_strategies,
+    load_all_strategies as load_raw_screening_strategies,
+)
 from src.storage import DatabaseManager
 
 logger = logging.getLogger(__name__)
@@ -49,8 +52,9 @@ DSA_PRE_RANK_CONTEXT_MAX_CANDIDATES = 3
 DSA_SCREENING_LLM_CANDIDATE_MULTIPLIER = 2
 DSA_SCREENING_LLM_MAX_CANDIDATES = 12
 DSA_SCREENING_DAILY_FETCH_RETRIES = 3
-DSA_SCREENING_SNAPSHOT_SOURCE_PRIORITY = "sina,efinance,akshare_em,em_datacenter"
-DSA_SCREENING_SNAPSHOT_SOURCE_PRIORITY_WITH_TUSHARE = "tushare,sina,efinance,akshare_em,em_datacenter"
+DSA_SCREENING_DAILY_FETCH_MAX_WORKERS = 8
+DSA_SCREENING_SNAPSHOT_SOURCE_PRIORITY = "tencent,sina,efinance,akshare_em,em_datacenter"
+DSA_SCREENING_SNAPSHOT_SOURCE_PRIORITY_WITH_TUSHARE = "tushare,tencent,sina,efinance,akshare_em,em_datacenter"
 DSA_SCREENING_CANDIDATE_CONTEXT_PROVIDERS = "news,fund_flow,announcement,quote"
 DSA_SCREENING_DATA_DIR = Path("data") / "screening"
 DSA_SCREENING_HOTSPOT_CACHE_PATH = DSA_SCREENING_DATA_DIR / "hotspots.json"
@@ -60,7 +64,7 @@ DSA_SCREENING_HOTSPOT_DETAIL_CACHE_TTL_SECONDS = 30 * 60
 DSA_SCREENING_HOTSPOT_EVENT_SUMMARY_MAX_CHARS = 90
 DSA_SCREENING_WHY_NOW_MAX_AGE_DAYS = 30
 DSA_SCREENING_HOTSPOT_PREFETCH_DETAIL_COUNT = 8
-DSA_SCREENING_HOTSPOT_CALL_TIMEOUT_SECONDS = 8
+DSA_SCREENING_HOTSPOT_CALL_TIMEOUT_SECONDS = 15
 DSA_SCREENING_HOTSPOT_SEARCH_TIMEOUT_SECONDS = 12
 DSA_SCREENING_HOTSPOT_UNAVAILABLE_CODE = "eastmoney_hotspot_unavailable"
 DSA_SCREENING_HOTSPOT_UNAVAILABLE_MESSAGE = "热点源连接中断，暂无可用缓存。"
@@ -876,6 +880,8 @@ class ScreeningStrategyResponse(BaseModel):
     market_scope: List[str] = Field(default_factory=list)
     market: str = ""
     analysis_skills: List[str] = Field(default_factory=list)
+    style: Dict[str, Any] = Field(default_factory=dict)
+    hard_filter_badges: List[str] = Field(default_factory=list)
 
 
 class ScreeningService:
@@ -1209,6 +1215,33 @@ class ScreeningService:
             return _with_hotspot_search_augmentation(base_detail, topic=topic_text)
         return base_detail
 
+    def parse_custom_strategy(
+        self,
+        *,
+        query: str,
+        market: str = "cn",
+    ) -> Dict[str, Any]:
+        _ensure_screening_enabled(self.config)
+        _ensure_screening_available_for_use()
+        _ensure_supported_market(market)
+
+        from src.services.screening_custom_parser import parse_natural_language_screening_query
+
+        with _screening_runtime_env(self.config):
+            pipeline_config = ScreeningPipelineConfig.from_env()
+        with _screening_litellm_headers(self.config):
+            try:
+                return parse_natural_language_screening_query(
+                    query,
+                    pipeline_config=pipeline_config,
+                    enable_llm=True,
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail={"error": "screening_custom_parse_invalid", "message": str(exc)},
+                ) from exc
+
     def screen(
         self,
         *,
@@ -1216,23 +1249,29 @@ class ScreeningService:
         market: str,
         max_results: int,
         selection_seed: str = "",
+        custom_spec: Optional[Dict[str, Any]] = None,
         progress_callback: Callable[[int, str], None] | None = None,
     ) -> Dict[str, Any]:
         _ensure_screening_enabled(self.config)
         _ensure_screening_available_for_use()
         _ensure_supported_market(market)
-        _ensure_supported_strategy(strategy)
+        effective_strategy = (strategy or "").strip() or ("custom" if custom_spec else "dual_low")
+        _ensure_supported_strategy(effective_strategy)
 
         candidate_context_cache: Dict[str, Dict[str, Any]] = {}
         try:
+            extra_kwargs: Dict[str, Any] = {}
+            if custom_spec:
+                extra_kwargs["custom_spec"] = custom_spec
             raw = _call_screening_screen(
-                strategy,
+                effective_strategy,
                 market,
                 max_results,
                 self.config,
                 selection_seed=selection_seed,
                 progress_callback=progress_callback,
                 candidate_context_cache=candidate_context_cache,
+                **extra_kwargs,
             )
         except ValueError as exc:
             raise HTTPException(
@@ -1616,6 +1655,74 @@ def _extract_screening_diagnostics(exc: HTTPException) -> Optional[Dict[str, str
     return {str(key): str(value) for key, value in diagnostics.items()}
 
 
+def _format_cn_money_threshold(value: float) -> str:
+    if abs(value) >= 1e8:
+        yi = value / 1e8
+        return f"{int(yi) if yi.is_integer() else round(yi, 1)}亿"
+    if abs(value) >= 1e4:
+        wan = value / 1e4
+        return f"{int(wan) if wan.is_integer() else round(wan, 1)}万"
+    return f"{int(value) if float(value).is_integer() else round(value, 1)}"
+
+
+def _format_num_clean(value: float) -> str:
+    return str(int(value)) if float(value).is_integer() else str(round(float(value), 2))
+
+
+def _build_hard_filter_badges_from_config(hf: Any) -> List[str]:
+    if hf is None:
+        return []
+    badges: List[str] = []
+    if getattr(hf, "exclude_st", False):
+        badges.append("剔除 ST")
+    pe_min = getattr(hf, "pe_ttm_min", None)
+    pe_max = getattr(hf, "pe_ttm_max", None)
+    if pe_min is not None and pe_max is not None:
+        badges.append(f"{_format_num_clean(pe_min)} < PE ≤ {_format_num_clean(pe_max)}")
+    elif pe_max is not None:
+        badges.append(f"PE ≤ {_format_num_clean(pe_max)}")
+    pb_min = getattr(hf, "pb_min", None)
+    pb_max = getattr(hf, "pb_max", None)
+    if pb_min is not None and pb_max is not None:
+        badges.append(f"{_format_num_clean(pb_min)} < PB ≤ {_format_num_clean(pb_max)}")
+    elif pb_max is not None:
+        badges.append(f"PB ≤ {_format_num_clean(pb_max)}")
+    mv_min = getattr(hf, "market_cap_min", None)
+    mv_max = getattr(hf, "market_cap_max", None)
+    if mv_min is not None and mv_max is not None:
+        badges.append(f"市值 {_format_cn_money_threshold(mv_min)}~{_format_cn_money_threshold(mv_max)}")
+    elif mv_min is not None:
+        badges.append(f"市值 ≥ {_format_cn_money_threshold(mv_min)}")
+    amt_min = getattr(hf, "amount_min", None)
+    if amt_min is not None:
+        badges.append(f"成交额 ≥ {_format_cn_money_threshold(amt_min)}")
+    tr_min = getattr(hf, "turnover_rate_min", None)
+    if tr_min is not None:
+        badges.append(f"换手 ≥ {_format_num_clean(tr_min)}%")
+    vr_min = getattr(hf, "volume_ratio_min", None)
+    if vr_min is not None:
+        badges.append(f"量比 ≥ {_format_num_clean(vr_min)}")
+    chg_min = getattr(hf, "change_pct_min", None)
+    chg_max = getattr(hf, "change_pct_max", None)
+    if chg_min is not None and chg_max is not None:
+        badges.append(f"当日涨跌 {_format_num_clean(chg_min)}% ~ {_format_num_clean(chg_max)}%")
+    if getattr(hf, "require_ma_bullish", False):
+        badges.append("均线多头排列")
+    if getattr(hf, "require_price_above_ma20", False):
+        badges.append("收盘站上 MA20")
+    pb_ma20_min = getattr(hf, "pullback_to_ma20_pct_min", None)
+    pb_ma20_max = getattr(hf, "pullback_to_ma20_pct_max", None)
+    if pb_ma20_min is not None and pb_ma20_max is not None:
+        badges.append(f"偏离 MA20 {_format_num_clean(pb_ma20_min)}% ~ {_format_num_clean(pb_ma20_max)}%")
+    bo_min = getattr(hf, "breakout_20d_pct_min", None)
+    if bo_min is not None:
+        badges.append("突破近20日高点")
+    dd_min = getattr(hf, "max_drawdown_20d_pct_min", None)
+    if dd_min is not None:
+        badges.append(f"20日回撤 ≥ {_format_num_clean(dd_min)}%")
+    return badges[:6]
+
+
 def _list_strategies() -> List[Dict[str, Any]]:
     raw = _to_plain(load_screening_strategies())
     if not isinstance(raw, list):
@@ -1624,16 +1731,21 @@ def _list_strategies() -> List[Dict[str, Any]]:
             detail={"error": "screening_invalid_result", "message": "选股策略列表结构非法。"},
         )
 
+    try:
+        raw_catalog = load_raw_screening_strategies(ScreeningPipelineConfig.from_env().strategies_dir)
+    except Exception:
+        raw_catalog = {}
+
     normalized: List[Dict[str, Any]] = []
     for item in raw:
-        strategy = _normalize_strategy(item)
+        strategy = _normalize_strategy(item, raw_catalog=raw_catalog)
         if not strategy.get("id"):
             continue
         normalized.append(strategy)
     return normalized
 
 
-def _normalize_strategy(raw: Any) -> Dict[str, Any]:
+def _normalize_strategy(raw: Any, *, raw_catalog: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     item = _to_plain(raw)
     if isinstance(item, str):
         return _strategy_model(id=item, name=item, title=item)
@@ -1655,6 +1767,13 @@ def _normalize_strategy(raw: Any) -> Dict[str, Any]:
     )
     name = str(item.get("display_name") or item.get("name") or item.get("title") or strategy_id)
     category = str(item.get("category") or item.get("tag") or "")
+    raw_style = item.get("style") if isinstance(item.get("style"), dict) else {}
+    explicit_badges = _list_text_values(item.get("hard_filter_badges") or item.get("hardFilterBadges"))
+    if not explicit_badges and raw_catalog and strategy_id in raw_catalog:
+        strat_obj = raw_catalog.get(strategy_id)
+        hf_cfg = getattr(getattr(strat_obj, "screening", None), "hard_filters", None)
+        explicit_badges = _build_hard_filter_badges_from_config(hf_cfg)
+
     return _strategy_model(
         id=strategy_id,
         name=name,
@@ -1668,6 +1787,8 @@ def _normalize_strategy(raw: Any) -> Dict[str, Any]:
         analysis_skills=_list_text_values(
             item.get("analysis_skills") or item.get("analysisSkills")
         ),
+        style=dict(raw_style),
+        hard_filter_badges=explicit_badges,
     )
 
 
@@ -1755,6 +1876,7 @@ def _call_screening_screen(
     selection_seed: str = "",
     progress_callback: Callable[[int, str], None] | None = None,
     candidate_context_cache: Optional[Dict[str, Dict[str, Any]]] = None,
+    custom_spec: Optional[Dict[str, Any]] = None,
 ) -> Any:
     # Environment bridging is process-global, so keep it brief: materialize an
     # immutable pipeline config while holding the lock, then release it before
@@ -1767,6 +1889,8 @@ def _call_screening_screen(
             include_news=pipeline_config.has_llm_config(),
             candidate_context_cache=candidate_context_cache,
         )
+        if custom_spec:
+            pipeline_context["custom_spec"] = custom_spec
 
     daily_history_fetcher = _build_screening_dsa_daily_history_fetcher()
     with _screening_litellm_headers(config):
@@ -1830,16 +1954,33 @@ def _build_screening_dsa_daily_history_fetcher() -> Optional[Callable[..., Any]]
         cache_dir: str | Path | None = None,
         cache_ttl_seconds: float | None = None,
     ) -> Any:
+        normalized_code = code
+        normalize_code = getattr(daily_module, "_normalize_daily_code", None)
+        if callable(normalize_code):
+            normalized_code = normalize_code(code)
+
+        cache_path = None
+        if cache_dir is not None:
+            cache_path_builder = getattr(daily_module, "_daily_history_cache_path", None)
+            if callable(cache_path_builder):
+                cache_path = cache_path_builder(
+                    cache_dir,
+                    code=normalized_code,
+                    source=source,
+                    lookback_days=int(lookback_days),
+                )
+                cache_reader = getattr(daily_module, "_read_daily_history_cache", None)
+                if callable(cache_reader) and isinstance(cache_path, Path) and cache_path.is_file():
+                    cached = cache_reader(cache_path, ttl_seconds=cache_ttl_seconds)
+                    if cached is not None:
+                        return cached
+
         stale_dsa_history = None
         try:
             dsa_df, dsa_source = get_dsa_daily_history(code, lookback_days=lookback_days)
             normalized = _normalize_dsa_daily_history(dsa_df)
             if normalized is not None and not normalized.empty:
                 resolved_source = f"dsa:{dsa_source}"
-                normalized_code = code
-                normalize_code = getattr(daily_module, "_normalize_daily_code", None)
-                if callable(normalize_code):
-                    normalized_code = normalize_code(code)
                 normalized.attrs["source"] = resolved_source
                 normalized.attrs["daily_source"] = resolved_source
                 normalized.attrs["daily_requested_source"] = source
@@ -1853,16 +1994,9 @@ def _build_screening_dsa_daily_history_fetcher() -> Optional[Callable[..., Any]]
                         stale_dsa_history = normalized
                     else:
                         raise ValueError("invalid daily session")
-                elif cache_dir is not None:
-                    cache_path_builder = getattr(daily_module, "_daily_history_cache_path", None)
+                elif cache_path is not None:
                     cache_writer = getattr(daily_module, "_write_daily_history_cache", None)
-                    if callable(cache_path_builder) and callable(cache_writer):
-                        cache_path = cache_path_builder(
-                            cache_dir,
-                            code=normalized_code,
-                            source=source,
-                            lookback_days=int(lookback_days),
-                        )
+                    if callable(cache_writer):
                         cache_writer(
                             cache_path,
                             normalized,
@@ -1990,7 +2124,7 @@ def _build_screening_runtime_env(config: Config, *, max_results: Optional[int] =
     put("OPENAI_BASE_URL", config.openai_base_url or _first_channel_base_url(channels, {"openai"}))
     put_default("DAILY_SOURCE", "auto")
     put_default("DAILY_FETCH_RETRIES", str(DSA_SCREENING_DAILY_FETCH_RETRIES))
-    put_default("DAILY_FETCH_MAX_WORKERS", "1")
+    put_default("DAILY_FETCH_MAX_WORKERS", str(DSA_SCREENING_DAILY_FETCH_MAX_WORKERS))
     put("LLM_CANDIDATE_CONTEXT_ENABLED", "false")
     put_default("LLM_CANDIDATE_CONTEXT_PROVIDERS", DSA_SCREENING_CANDIDATE_CONTEXT_PROVIDERS)
     put_default("LLM_CANDIDATE_MULTIPLIER", str(DSA_SCREENING_LLM_CANDIDATE_MULTIPLIER))
@@ -2022,10 +2156,17 @@ class DsaEastMoneyHotspotProvider:
     """Minimal EastMoney board provider for Screening hotspot scoring."""
 
     _screening_source_calls_bounded = True
-    _BASE_URL = "https://push2.eastmoney.com/api/qt/clist/get"
+    _BASE_URL = "https://82.push2.eastmoney.com/api/qt/clist/get"
     _AKSHARE_CALL_TIMEOUT_SECONDS = 4.0
-    _CONSTITUENT_HTTP_TIMEOUT = (1.0, 2.0)
+    _CONSTITUENT_HTTP_TIMEOUT = (1.5, 3.0)
     _CONSTITUENT_WORKER_SLOTS = threading.BoundedSemaphore(4)
+    _SHARED_CACHE_LOCK = threading.Lock()
+    _BOARD_CODE_CACHE: Dict[str, Tuple[str, float]] = {}
+    _BOARD_CODE_CACHE_TTL_SECONDS = 1800.0
+    _SINA_NODE_CACHE: Dict[str, Tuple[str, float]] = {}
+    _SINA_NODE_CACHE_TTL_SECONDS = 1800.0
+    _THS_CONCEPT_NAMES_CACHE: Tuple[Any, float] = (None, 0.0)
+    _THS_CONCEPT_NAMES_TTL_SECONDS = 3600.0
     _COMMON_PARAMS = {
         "pn": "1",
         "po": "1",
@@ -2033,7 +2174,7 @@ class DsaEastMoneyHotspotProvider:
         "ut": "bd1d9ddb04089700cf9c27f6f7426281",
         "fltt": "2",
         "invt": "2",
-        "fid": "f12",
+        "fid": "f3",
         "fields": "f2,f3,f4,f12,f13,f14,f104,f105,f128,f136,f140,f141,f207",
     }
     _BROAD_BOARD_KEYWORDS = (
@@ -2072,6 +2213,9 @@ class DsaEastMoneyHotspotProvider:
         "央国企",
         "国企改革",
         "专精特新",
+        "ST股",
+        "ST板块",
+        "退市",
         "其他",
         "Ⅱ",
         "Ⅲ",
@@ -2131,6 +2275,8 @@ class DsaEastMoneyHotspotProvider:
 
         self._board_changes_raw_cache: Any = None
         self._board_changes_frame_cache: Any = None
+        self._board_changes_failed: bool = False
+        self._rankings_failed: set[str] = set()
         self._constituent_cache: Dict[Tuple[str, str], Any] = {}
         self._session = requests.Session()
         self._request_lock = threading.RLock()
@@ -2172,7 +2318,8 @@ class DsaEastMoneyHotspotProvider:
         return remaining
 
     def _akshare_timeout_seconds(self) -> float:
-        return self._remaining_source_timeout(self._AKSHARE_CALL_TIMEOUT_SECONDS)
+        remaining = self._remaining_source_timeout(self._AKSHARE_CALL_TIMEOUT_SECONDS)
+        return min(float(self._AKSHARE_CALL_TIMEOUT_SECONDS), remaining)
 
     def _http_timeout(self) -> Tuple[float, float]:
         deadline = _DSA_HOTSPOT_CALL_DEADLINE.get()
@@ -2235,7 +2382,16 @@ class DsaEastMoneyHotspotProvider:
             frame = self._fetch_rankings_with_fallback("concept")
             if frame is not None and not frame.empty:
                 return frame
-            return self._fetch_board_names(source_fs="m:90 t:3 f:!50")
+            try:
+                frame = self._fetch_board_names(source_fs="m:90 t:3 f:!50")
+                if frame is not None and not frame.empty:
+                    return frame
+            except Exception as exc:
+                logger.warning(
+                    "Screening EastMoney concept board-name fetch failed; falling back to Sina concepts: %s",
+                    exc,
+                )
+            return self._fetch_sina_board_names(source_fs="m:90 t:3 f:!50")
 
     def stock_board_industry_name_em(self) -> Any:
         with self._source_call_budget():
@@ -2247,7 +2403,16 @@ class DsaEastMoneyHotspotProvider:
             frame = self._fetch_rankings_with_fallback("industry")
             if frame is not None and not frame.empty:
                 return frame
-            return self._fetch_board_names(source_fs="m:90 t:2 f:!50")
+            try:
+                frame = self._fetch_board_names(source_fs="m:90 t:2 f:!50")
+                if frame is not None and not frame.empty:
+                    return frame
+            except Exception as exc:
+                logger.warning(
+                    "Screening EastMoney industry board-name fetch failed; falling back to Sina industries: %s",
+                    exc,
+                )
+            return self._fetch_sina_board_names(source_fs="m:90 t:2 f:!50")
 
     def hotspot_rows(self, *, top: int = 12) -> List[Dict[str, Any]]:
         import pandas as pd
@@ -2330,6 +2495,17 @@ class DsaEastMoneyHotspotProvider:
         repeated upstream failures from creating unbounded active tasks, and
         the executor joins every admitted worker before this method returns.
         """
+        # Fast path: when live board discovery already cached a direct EastMoney BK code
+        # or Sina node for this topic and direct fetch returns rich live constituents,
+        # avoid waiting on secondary HTML scraping.
+        if self._lookup_cached_board_code(topic) or self._lookup_cached_sina_node(topic):
+            try:
+                direct = self._fetch_eastmoney_constituents(topic, source=source)
+                if direct is not None and not bool(getattr(direct, "empty", False)) and len(direct) >= 6:
+                    return [direct]
+            except Exception as exc:
+                logger.info("Screening direct constituent fast-path failed for %s: %s", topic, exc)
+
         fetchers: List[Tuple[str, Callable[[], Any]]] = [
             ("eastmoney", lambda: self._fetch_eastmoney_constituents(topic, source=source)),
         ]
@@ -2479,15 +2655,22 @@ class DsaEastMoneyHotspotProvider:
 
     def _fetch_board_changes_raw(self) -> Any:
         import akshare as ak
+        import pandas as pd
         from data_provider.akshare_fetcher import _akshare_call_with_timeout
 
         if self._board_changes_raw_cache is not None:
             return self._board_changes_raw_cache.copy()
-        df = _akshare_call_with_timeout(
-            ak.stock_board_change_em,
-            timeout=self._akshare_timeout_seconds(),
-            call_name="screening.stock_board_change_em",
-        )
+        if getattr(self, "_board_changes_failed", False):
+            return pd.DataFrame()
+        try:
+            df = _akshare_call_with_timeout(
+                ak.stock_board_change_em,
+                timeout=self._akshare_timeout_seconds(),
+                call_name="screening.stock_board_change_em",
+            )
+        except Exception:
+            self._board_changes_failed = True
+            raise
         self._board_changes_raw_cache = df
         return df.copy() if df is not None else df
 
@@ -2529,11 +2712,131 @@ class DsaEastMoneyHotspotProvider:
     def _fetch_rankings_with_fallback(self, source: str) -> Any:
         import pandas as pd
 
+        failed_set = getattr(self, "_rankings_failed", None)
+        if isinstance(failed_set, set) and source in failed_set:
+            return pd.DataFrame()
         try:
             return self._fetch_rankings(source)
         except Exception as exc:
+            if isinstance(failed_set, set):
+                failed_set.add(source)
             logger.warning("Screening hotspot %s ranking fetch failed; falling back to board names: %s", source, exc)
             return pd.DataFrame()
+
+    def _fetch_sina_board_names(self, *, source_fs: str) -> Any:
+        import pandas as pd
+
+        is_industry = "t:2" in str(source_fs or "")
+        url = (
+            "https://money.finance.sina.com.cn/q/view/newSinaHy.php"
+            if is_industry
+            else "https://vip.stock.finance.sina.com.cn/q/view/newFLJK.php?param=class"
+        )
+        response = self._session.get(
+            url,
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=self._http_timeout(),
+        )
+        response.raise_for_status()
+        text = response.content.decode("gbk", "ignore")
+        match = re.search(r"\{.*\}", text, re.S)
+        if not match:
+            return pd.DataFrame()
+        raw_map = json.loads(match.group(0))
+        if not isinstance(raw_map, dict):
+            return pd.DataFrame()
+
+        now_ts = time.monotonic()
+        parsed_rows: List[Dict[str, Any]] = []
+        for node_key, value in raw_map.items():
+            if not isinstance(value, str):
+                continue
+            parts = value.split(",")
+            if len(parts) < 13:
+                continue
+            name = re.sub(r"\s+", "", parts[1]).strip()
+            if not name or self._is_broad_board(name):
+                continue
+            chg = _safe_float(parts[5])
+            if chg is None:
+                continue
+            leader_code = re.sub(r"^(sh|sz|bj)", "", parts[8].strip(), flags=re.I)
+            leader_name = re.sub(r"\s+", "", parts[12]).strip()
+            with self._SHARED_CACHE_LOCK:
+                self._SINA_NODE_CACHE[name] = (str(node_key).strip(), now_ts)
+            parsed_rows.append({
+                "板块名称": name,
+                "涨跌幅": round(chg, 2),
+                "name": name,
+                "change_pct": round(chg, 2),
+                "sina_node": str(node_key).strip(),
+                "leader": leader_name or leader_code,
+                "leader_code": leader_code,
+                "source": "sina_board_spot",
+            })
+
+        parsed_rows.sort(key=lambda item: float(item.get("change_pct") or -999.0), reverse=True)
+        for idx, item in enumerate(parsed_rows, start=1):
+            item["序号"] = idx
+            item["rank"] = idx
+        return pd.DataFrame(parsed_rows[:100])
+
+    def _lookup_cached_sina_node(self, topic: str) -> str:
+        topic_text = _env_text(topic)
+        if not topic_text:
+            return ""
+        now_ts = time.monotonic()
+        with self._SHARED_CACHE_LOCK:
+            hit = self._SINA_NODE_CACHE.get(topic_text)
+            if hit and now_ts - hit[1] <= self._SINA_NODE_CACHE_TTL_SECONDS:
+                return hit[0]
+            for name, (node, ts) in self._SINA_NODE_CACHE.items():
+                if now_ts - ts <= self._SINA_NODE_CACHE_TTL_SECONDS and (
+                    name == topic_text or topic_text in name or name in topic_text
+                ):
+                    return node
+        return ""
+
+    def _fetch_sina_constituents(self, topic: str, *, node: str) -> Any:
+        import pandas as pd
+
+        if not node:
+            return pd.DataFrame()
+        response = self._session.get(
+            "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData",
+            params={
+                "page": "1",
+                "num": "25",
+                "sort": "changepercent",
+                "asc": "0",
+                "node": node,
+                "symbol": "",
+                "_s_r_a": "init",
+            },
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=self._http_timeout(),
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, list):
+            return pd.DataFrame()
+        rows = []
+        for item in payload:
+            if not isinstance(item, dict):
+                continue
+            code = _env_text(item.get("code"))
+            name = re.sub(r"\s+", "", _env_text(item.get("name")))
+            if not code or not name:
+                continue
+            rows.append({
+                "code": code,
+                "name": name,
+                "price": _safe_float(item.get("trade")),
+                "change_pct": _safe_float(item.get("changepercent")),
+                "amount": _safe_float(item.get("amount")),
+                "turnover_rate": _safe_float(item.get("turnoverratio")),
+            })
+        return pd.DataFrame(rows)
 
     def _fetch_board_names(self, *, source_fs: str) -> Any:
         import pandas as pd
@@ -2549,22 +2852,36 @@ class DsaEastMoneyHotspotProvider:
         response.raise_for_status()
         payload = response.json()
         rows = ((payload.get("data") or {}).get("diff") or []) if isinstance(payload, dict) else []
-        normalized = [
-            {
-                "板块名称": str(row.get("f14") or "").strip(),
+        now_ts = time.monotonic()
+        normalized = []
+        for row in rows:
+            name = str(row.get("f14") or "").strip()
+            if not name or self._is_broad_board(name):
+                continue
+            up_val = _safe_float(row.get("f104"))
+            down_val = _safe_float(row.get("f105"))
+            if up_val is not None and down_val is not None and (up_val + down_val) < 5:
+                continue
+            bk_code = str(row.get("f12") or "").strip()
+            if bk_code.startswith("BK"):
+                with self._SHARED_CACHE_LOCK:
+                    self._BOARD_CODE_CACHE[name] = (bk_code, now_ts)
+            rank_idx = len(normalized) + 1
+            leader_name = str(row.get("f128") or row.get("f140") or "").strip()
+            normalized.append({
+                "板块名称": name,
                 "涨跌幅": row.get("f3"),
-                "序号": index + 1,
-                "name": str(row.get("f14") or "").strip(),
+                "序号": rank_idx,
+                "name": name,
                 "change_pct": row.get("f3"),
-                "rank": index + 1,
-                "leader": str(row.get("f140") or row.get("f128") or "").strip(),
+                "rank": rank_idx,
+                "board_code": bk_code,
+                "leader": leader_name,
+                "leader_code": str(row.get("f140") or "").strip(),
                 "up_count": row.get("f104"),
                 "down_count": row.get("f105"),
                 "source": "eastmoney_push2_board_spot",
-            }
-            for index, row in enumerate(rows)
-            if str(row.get("f14") or "").strip()
-        ]
+            })
         return pd.DataFrame(normalized)
 
     def _find_board_change(self, topic: str) -> Dict[str, Any]:
@@ -2791,9 +3108,175 @@ class DsaEastMoneyHotspotProvider:
             if _env_text(row.get("项目"))
         }
 
+    def _lookup_cached_board_code(self, topic: str) -> str:
+        topic_text = _env_text(topic)
+        if not topic_text:
+            return ""
+        now_ts = time.monotonic()
+        with self._SHARED_CACHE_LOCK:
+            hit = self._BOARD_CODE_CACHE.get(topic_text)
+            if hit and now_ts - hit[1] <= self._BOARD_CODE_CACHE_TTL_SECONDS:
+                return hit[0]
+            for name, (bk_code, ts) in self._BOARD_CODE_CACHE.items():
+                if now_ts - ts <= self._BOARD_CODE_CACHE_TTL_SECONDS and (
+                    name == topic_text or topic_text in name or name in topic_text
+                ):
+                    return bk_code
+        return ""
+
+    def _fetch_eastmoney_push2_constituents(self, topic: str, *, bk_code: str) -> Any:
+        import pandas as pd
+
+        if not bk_code:
+            return pd.DataFrame()
+        params = {
+            "pn": "1",
+            "pz": "25",
+            "po": "1",
+            "np": "1",
+            "ut": self._COMMON_PARAMS["ut"],
+            "fltt": "2",
+            "invt": "2",
+            "fid": "f3",
+            "fs": f"b:{bk_code}+f:!50",
+            "fields": "f2,f3,f6,f8,f10,f12,f14,f62",
+        }
+        response = self._eastmoney_get(
+            self._BASE_URL,
+            params=params,
+            timeout=self._http_timeout(),
+            headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json,text/plain,*/*"},
+        )
+        response.raise_for_status()
+        payload = response.json()
+        diff = ((payload.get("data") or {}).get("diff") or []) if isinstance(payload, dict) else []
+        rows = []
+        for item in diff:
+            code = _env_text(item.get("f12"))
+            name = _env_text(item.get("f14"))
+            if not code or not name:
+                continue
+            rows.append({
+                "code": code,
+                "name": name,
+                "price": _safe_float(item.get("f2")),
+                "change_pct": _safe_float(item.get("f3")),
+                "amount": _safe_float(item.get("f6")),
+                "turnover_rate": _safe_float(item.get("f8")),
+                "volume_ratio": _safe_float(item.get("f10")),
+                "net_inflow": _safe_float(item.get("f62")),
+            })
+        return pd.DataFrame(rows)
+
+    def _enrich_constituents_with_tencent_quotes(self, frame: Any) -> Any:
+        import pandas as pd
+        import requests
+
+        df = pd.DataFrame(frame)
+        if df.empty or "code" not in df.columns:
+            return df
+        missing_codes: List[str] = []
+        for _, row in df.iterrows():
+            code = _env_text(row.get("code"))
+            chg = _safe_float(row.get("change_pct"))
+            if chg is None and re.fullmatch(r"\d{6}", code) and not code.startswith("88"):
+                missing_codes.append(code)
+        if not missing_codes:
+            return df
+
+        def _tencent_symbol(code: str) -> str:
+            if code.startswith(("6", "9")):
+                return f"sh{code}"
+            if code.startswith(("8", "4")):
+                return f"bj{code}"
+            return f"sz{code}"
+
+        target_codes = _dedupe_strings(missing_codes)[:30]
+        query = ",".join(_tencent_symbol(c) for c in target_codes)
+        try:
+            response = requests.get(
+                f"http://qt.gtimg.cn/q={query}",
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=self._http_timeout(),
+            )
+            response.raise_for_status()
+        except Exception as exc:
+            logger.info("Screening Tencent batch quote enrichment failed: %s", exc)
+            return df
+
+        quote_map: Dict[str, Dict[str, Optional[float]]] = {}
+        for line in response.text.splitlines():
+            match = re.search(r'="([^"]+)"', line)
+            if not match:
+                continue
+            parts = match.group(1).split("~")
+            if len(parts) < 40:
+                continue
+            q_code = _env_text(parts[2])
+            if not q_code:
+                continue
+            amt_wan = _safe_float(parts[37])
+            quote_map[q_code] = {
+                "price": _safe_float(parts[3]),
+                "change_pct": _safe_float(parts[32]),
+                "amount": amt_wan * 10000.0 if amt_wan is not None else None,
+                "turnover_rate": _safe_float(parts[38]),
+                "volume_ratio": _safe_float(parts[49]) if len(parts) > 49 else None,
+            }
+
+        if not quote_map:
+            return df
+
+        enriched_rows: List[Dict[str, Any]] = []
+        for _, row in df.iterrows():
+            rec = row.to_dict()
+            code = _env_text(rec.get("code"))
+            q = quote_map.get(code)
+            if q:
+                if _safe_float(rec.get("change_pct")) is None and q.get("change_pct") is not None:
+                    rec["change_pct"] = q["change_pct"]
+                if _safe_float(rec.get("amount")) is None and q.get("amount") is not None:
+                    rec["amount"] = q["amount"]
+                if _safe_float(rec.get("turnover_rate")) is None and q.get("turnover_rate") is not None:
+                    rec["turnover_rate"] = q["turnover_rate"]
+                if _safe_float(rec.get("volume_ratio")) is None and q.get("volume_ratio") is not None:
+                    rec["volume_ratio"] = q["volume_ratio"]
+                if _safe_float(rec.get("price")) is None and q.get("price") is not None:
+                    rec["price"] = q["price"]
+            enriched_rows.append(rec)
+        return pd.DataFrame(enriched_rows)
+
     def _fetch_eastmoney_constituents(self, topic: str, *, source: str) -> Any:
         import akshare as ak
         from data_provider.akshare_fetcher import _akshare_call_with_timeout
+
+        bk_code = self._lookup_cached_board_code(topic)
+        if bk_code:
+            try:
+                direct_df = self._fetch_eastmoney_push2_constituents(topic, bk_code=bk_code)
+                if direct_df is not None and not direct_df.empty:
+                    return direct_df
+            except Exception as exc:
+                logger.info(
+                    "Screening direct EastMoney push2 constituents failed for %s (%s): %s",
+                    topic,
+                    bk_code,
+                    exc,
+                )
+
+        sina_node = self._lookup_cached_sina_node(topic)
+        if sina_node:
+            try:
+                sina_df = self._fetch_sina_constituents(topic, node=sina_node)
+                if sina_df is not None and not sina_df.empty:
+                    return sina_df
+            except Exception as exc:
+                logger.info(
+                    "Screening direct Sina constituents failed for %s (%s): %s",
+                    topic,
+                    sina_node,
+                    exc,
+                )
 
         fetch = (
             ak.stock_board_industry_cons_em
@@ -2826,13 +3309,21 @@ class DsaEastMoneyHotspotProvider:
         for match in re.finditer(r">(\d{6})<.*?>([^<>\n]{2,12})<", html, re.S):
             code_text = match.group(1)
             name_text = re.sub(r"\s+", "", match.group(2))
-            if code_text in seen or not name_text or re.search(r"\d", name_text):
+            if (
+                code_text in seen
+                or code_text.startswith("88")
+                or not name_text
+                or re.search(r"\d", name_text)
+            ):
                 continue
             seen.add(code_text)
             rows.append({"code": code_text, "name": name_text})
             if len(rows) >= 80:
                 break
-        return pd.DataFrame(rows)
+        df = pd.DataFrame(rows)
+        if not df.empty:
+            df = self._enrich_constituents_with_tencent_quotes(df)
+        return df
 
     def _resolve_ths_concept_code(self, topic: str) -> str:
         df = self._fetch_ths_concept_names()
@@ -2855,6 +3346,44 @@ class DsaEastMoneyHotspotProvider:
         return ""
 
     def _fetch_ths_concept_names(self) -> Any:
+        import pandas as pd
+        import requests
+
+        now_ts = time.monotonic()
+        with self._SHARED_CACHE_LOCK:
+            cached_df, cached_ts = self._THS_CONCEPT_NAMES_CACHE
+            if (
+                cached_df is not None
+                and not cached_df.empty
+                and now_ts - cached_ts <= self._THS_CONCEPT_NAMES_TTL_SECONDS
+            ):
+                return cached_df.copy()
+
+        try:
+            response = requests.get(
+                "https://q.10jqka.com.cn/gn/",
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=self._http_timeout(),
+            )
+            response.raise_for_status()
+            html = response.content.decode("gbk", "ignore")
+            pairs = re.findall(r'/gn/detail/code/(\d+)/"[^>]*>([^<]+)<', html)
+            rows = []
+            seen: set[str] = set()
+            for code_text, raw_name in pairs:
+                name_text = _env_text(raw_name)
+                if not code_text or not name_text or code_text in seen:
+                    continue
+                seen.add(code_text)
+                rows.append({"code": code_text, "name": name_text})
+            if rows:
+                df = pd.DataFrame(rows)
+                with self._SHARED_CACHE_LOCK:
+                    type(self)._THS_CONCEPT_NAMES_CACHE = (df.copy(), now_ts)
+                return df
+        except Exception as exc:
+            logger.info("Screening direct THS concept list fetch failed; falling back to AkShare: %s", exc)
+
         import akshare as ak
         from data_provider.akshare_fetcher import _akshare_call_with_timeout
 
@@ -2880,12 +3409,13 @@ class DsaEastMoneyHotspotProvider:
         name = _env_text(summary.get("板块异动最频繁个股及所属类型-股票名称"))
         if not code and not name:
             return pd.DataFrame()
-        return pd.DataFrame([{
+        df = pd.DataFrame([{
             "code": code,
             "name": name,
             "change_pct": None,
             "hot_stock_score": 60.0,
         }])
+        return self._enrich_constituents_with_tencent_quotes(df)
 
     def _related_hotspot_constituents(self, topic: str) -> Any:
         import pandas as pd
@@ -3364,7 +3894,7 @@ def get_dsa_daily_history(stock_code: str, *, lookback_days: int = 120) -> Tuple
 
     normalized_code = _env_text(stock_code).zfill(6)
     days = max(int(lookback_days or 0), 30)
-    return load_history_df(normalized_code, days=days)
+    return load_history_df(normalized_code, days=days, allow_network_fallback=False)
 
 
 def _normalize_dsa_daily_history(raw_df: Any) -> Any:
@@ -3948,6 +4478,7 @@ def _strategy_factor_weights(
     strategies = _to_plain(load_screening_strategies())
     if not isinstance(strategies, list):
         return {}
+    by_name: Dict[str, Dict[str, float]] = {}
     for strategy in strategies:
         if not isinstance(strategy, dict):
             continue
@@ -3958,10 +4489,20 @@ def _strategy_factor_weights(
             or strategy.get("name")
             or ""
         )
-        if name == strategy_name:
-            return _valid_positive_factor_weights(
+        if name:
+            by_name[name] = _valid_positive_factor_weights(
                 strategy.get("factor_weights") or strategy.get("factorWeights")
             )
+    if strategy_name in by_name:
+        return by_name[strategy_name]
+    parts = [p.strip() for p in re.split(r"[+,]", strategy_name or "") if p.strip()]
+    matched_weights = [by_name[p] for p in dict.fromkeys(parts) if p in by_name and by_name[p]]
+    if matched_weights:
+        all_keys = list(dict.fromkeys(k for w in matched_weights for k in w.keys()))
+        return {
+            k: round(sum(w.get(k, 0.0) for w in matched_weights) / len(matched_weights), 6)
+            for k in all_keys
+        }
     return {}
 
 

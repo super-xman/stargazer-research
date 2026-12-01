@@ -257,11 +257,14 @@ def get_history_list(
         HistoryListResponse: 历史记录列表
     """
     try:
+        from src.data.stock_index_loader import resolve_stock_query_code
+
         service = HistoryService(db_manager)
-        
+        resolved_stock_code = resolve_stock_query_code(stock_code)
+
         # 使用 def 而非 async def，FastAPI 自动在线程池中执行
         result = service.get_history_list(
-            stock_code=stock_code,
+            stock_code=resolved_stock_code,
             report_type=report_type,
             start_date=start_date,
             end_date=end_date,
@@ -289,6 +292,7 @@ def get_history_list(
                 volume_ratio=item.get("volume_ratio"),
                 turnover_rate=item.get("turnover_rate"),
                 model_used=item.get("model_used"),
+                skills=item.get("skills"),
                 created_at=item.get("created_at"),
                 market_phase_summary=item.get("market_phase_summary"),
                 asset_type=item.get("asset_type"),
@@ -607,6 +611,7 @@ def get_history_detail(
             current_price=current_price,
             change_pct=change_pct,
             model_used=normalize_model_used(result.get("model_used")),
+            skills=result.get("skills"),
             market_phase_summary=market_phase_summary,
             asset_type=asset_type_from_canonical_code(
                 result.get("storage_stock_code") or result.get("stock_code")

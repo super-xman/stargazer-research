@@ -976,6 +976,52 @@ class AnalysisHistoryTestCase(unittest.TestCase):
             )
             self.assertEqual(response.items[0].region, "jp,kr")
 
+    def test_legacy_market_review_placeholder_advice_enriched_from_market_light(self) -> None:
+        """Legacy market_review rows with '查看复盘' and 50 score should surface MarketLight stance & score."""
+        legacy_market = AnalysisResult(
+            code="MARKET",
+            name="大盘复盘",
+            sentiment_score=50,
+            trend_prediction="大盘复盘",
+            operation_advice="查看复盘",
+            analysis_summary="一、盘面总览",
+        )
+        record_id = self.db.save_analysis_history(
+            result=legacy_market,
+            query_id="query_legacy_market_light_enrich",
+            report_type="market_review",
+            news_content="# 2026-11-30 大盘复盘",
+            context_snapshot={
+                "report_kind": "market_review",
+                "market_review_region": "cn",
+                "market_light_snapshots": {
+                    "cn": {
+                        "region": "cn",
+                        "trade_date": "2026-11-30",
+                        "status": "green",
+                        "score": 62,
+                        "label": "可进攻",
+                        "temperature_label": "偏暖",
+                        "reasons": ["主要指数平均涨跌幅 +2.75%"],
+                        "guidance": "风险偏好尚可，关注主线延续与仓位纪律。",
+                    }
+                },
+            },
+            save_snapshot=True,
+        )
+        service = HistoryService(self.db)
+        listed = service.get_history_list(stock_code="MARKET", report_type="market_review")
+        self.assertEqual(listed["items"][0]["sentiment_score"], 62)
+        self.assertEqual(listed["items"][0]["operation_advice"], "可进攻")
+        self.assertEqual(listed["items"][0]["trend_prediction"], "偏暖")
+        self.assertIn("风险偏好尚可", listed["items"][0]["analysis_summary"])
+
+        detail = service.get_history_detail_by_id(record_id)
+        self.assertIsNotNone(detail)
+        self.assertEqual(detail["sentiment_score"], 62)
+        self.assertEqual(detail["operation_advice"], "可进攻")
+        self.assertEqual(detail["trend_prediction"], "偏暖")
+
     def test_distinct_stock_bar_excludes_market_review_records_by_default(self) -> None:
         """The stock bar aggregation should not mix MARKET into ordinary stock entries."""
         stock_result = self._build_result()

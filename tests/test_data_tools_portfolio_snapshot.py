@@ -128,6 +128,62 @@ class TestGetPortfolioSnapshotTool(unittest.TestCase):
         self.assertIn("error", invalid)
         self.assertIn("YYYY-MM-DD", invalid["error"])
 
+    def test_holding_only_mode_suppresses_synthetic_negative_cash(self) -> None:
+        class _EmptyCashRepo:
+            def list_cash_ledger(self, _account_id, _as_of):
+                return []
+
+        class _HoldingOnlyPortfolioService:
+            def __init__(self):
+                self.repo = _EmptyCashRepo()
+
+            def get_portfolio_snapshot(self, **_kwargs):
+                return {
+                    "as_of": "2026-11-26",
+                    "cost_method": "fifo",
+                    "currency": "CNY",
+                    "account_count": 1,
+                    "total_cash": -889837.69,
+                    "total_market_value": 614787.91,
+                    "total_equity": -275049.79,
+                    "realized_pnl": 0.0,
+                    "unrealized_pnl": -275049.79,
+                    "fx_stale": False,
+                    "accounts": [
+                        {
+                            "account_id": 1,
+                            "account_name": "Default",
+                            "market": "cn",
+                            "base_currency": "CNY",
+                            "total_equity": -275049.79,
+                            "total_market_value": 614787.91,
+                            "total_cash": -889837.69,
+                            "realized_pnl": 0.0,
+                            "unrealized_pnl": -275049.79,
+                            "fx_stale": False,
+                            "positions": [],
+                        }
+                    ],
+                }
+
+        with (
+            patch("src.services.portfolio_service.PortfolioService", _HoldingOnlyPortfolioService),
+            patch("src.services.portfolio_risk_service.PortfolioRiskService", _FakeRiskService),
+        ):
+            result = _handle_get_portfolio_snapshot(include_positions=True)
+
+        self.assertEqual(result["status"], "ok")
+        snap = result["snapshot"]
+        self.assertFalse(snap["cash_tracked"])
+        self.assertIsNone(snap["total_cash"])
+        self.assertEqual(snap["total_equity"], 614787.91)
+        self.assertAlmostEqual(snap["total_cost"], 889837.70, places=2)
+        self.assertIn("Holding-only mode", snap["accounting_note"])
+        self.assertIsNone(snap["accounts"][0]["total_cash"])
+        self.assertEqual(snap["accounts"][0]["total_equity"], 614787.91)
+        self.assertFalse(result["risk"]["drawdown"]["alert"])
+        self.assertIsNone(result["risk"]["drawdown"]["current_drawdown_pct"])
+
 
 if __name__ == "__main__":
     unittest.main()

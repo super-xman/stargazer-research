@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -18,6 +18,7 @@ from typing import Callable
 import pandas as pd
 import requests
 
+from data_provider.tencent_fetcher import IPv4PreferredHTTPAdapter
 from data_provider.tushare_fetcher import (
     TUSHARE_PERMISSION_COOLDOWN_SECONDS,
     _build_tushare_token_scope,
@@ -64,6 +65,48 @@ _BAOSTOCK_LOCK = threading.Lock()
 _BAOSTOCK_OUTAGE_ERROR: str | None = None
 _SOURCE_HEALTH: dict[str, dict[str, object]] = {}
 _SOURCE_HEALTH_LOCK = threading.Lock()
+_ORIG_REQUESTS_GET = requests.get
+_HTTP_SESSION_LOCAL = threading.local()
+
+
+def _http_get(url: str, **kwargs):
+    if requests.get is not _ORIG_REQUESTS_GET:
+        return requests.get(url, **kwargs)
+    session = getattr(_HTTP_SESSION_LOCAL, "session", None)
+    if session is None:
+        session = requests.Session()
+        adapter = IPv4PreferredHTTPAdapter(pool_connections=4, pool_maxsize=8)
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
+        _HTTP_SESSION_LOCAL.session = session
+    return session.get(url, **kwargs)
+
+
+def _normalize_as_of_date(value: str | None) -> str:
+    text = str(value or "").strip()
+    if len(text) >= 10 and text[4] == "-" and text[7] == "-":
+        candidate = text[:10]
+        if candidate.replace("-", "").isdigit():
+            return candidate
+    if len(text) >= 8 and text[:8].isdigit():
+        return f"{text[:4]}-{text[4:6]}-{text[6:8]}"
+    return ""
+
+
+def _slice_daily_history_as_of(hist: pd.DataFrame, as_of_date: str) -> tuple[pd.DataFrame, bool]:
+    if not as_of_date or hist.empty:
+        return hist, False
+    date_col = "date" if "date" in hist.columns else ("日期" if "日期" in hist.columns else None)
+    if date_col is None:
+        return hist, False
+    normalized_dates = hist[date_col].astype(str).str.strip().str.slice(0, 10)
+    if not (normalized_dates > as_of_date).any():
+        return hist, False
+    sliced = hist.loc[normalized_dates <= as_of_date].copy()
+    if sliced.empty:
+        return hist, False
+    sliced.attrs.update(hist.attrs)
+    return sliced, True
 
 
 def enrich_daily_features(
@@ -77,6 +120,8 @@ def enrich_daily_features(
     cache_ttl_seconds: float | None = None,
     max_workers: int | None = None,
     history_fetcher: Callable[..., pd.DataFrame] | None = None,
+    progress_callback: Callable[[int, int], None] | None = None,
+    as_of_date: str | None = None,
 ) -> pd.DataFrame:
     """Attach daily technical features to the first ``max_rows`` candidates.
 
@@ -95,6 +140,8 @@ def enrich_daily_features(
     daily_source_order_notes: list[str] = []
     daily_source_health: dict[str, object] = {}
     success_count = 0
+    aligned_count = 0
+    normalized_as_of = _normalize_as_of_date(as_of_date)
     fetch_history = history_fetcher or fetch_daily_history
     selected_index = list(result.index[:max_rows])
     fetch_requests: list[tuple[object, str]] = []
@@ -119,6 +166,9 @@ def enrich_daily_features(
             if daily_history_is_stale(hist, code=code):
                 hist = hist.copy()
                 hist.attrs["daily_stale"] = True
+            aligned = False
+            if normalized_as_of:
+                hist, aligned = _slice_daily_history_as_of(hist, normalized_as_of)
             features = compute_daily_features(hist)
             features["daily_source"] = str(hist.attrs.get("daily_source", ""))
             metadata = {
@@ -126,6 +176,7 @@ def enrich_daily_features(
                 "daily_quality_flags": features.get("daily_quality_flags", ""),
                 "daily_source_order_notes": list(hist.attrs.get("daily_source_order_notes", []) or []),
                 "daily_source_health": dict(hist.attrs.get("daily_source_health", {}) or {}),
+                "daily_aligned": aligned,
             }
             return idx, features, None, metadata
         except Exception as exc:
@@ -134,12 +185,37 @@ def enrich_daily_features(
             features["daily_quality_flags"] = "fetch_failed"
             return idx, features, f"{code}: {exc}", {"daily_quality_flags": "fetch_failed"}
 
-    if len(fetch_requests) <= 1:
-        fetched_rows = [fetch_one(request) for request in fetch_requests]
+    total_requests = len(fetch_requests)
+    worker_limit = min(_normalize_max_workers(max_workers), max(total_requests, 1))
+    if total_requests <= 1 or worker_limit <= 1:
+        fetched_rows = []
+        for done_idx, request in enumerate(fetch_requests, start=1):
+            fetched_rows.append(fetch_one(request))
+            if progress_callback is not None:
+                try:
+                    progress_callback(done_idx, total_requests)
+                except Exception:
+                    pass
     else:
-        worker_limit = min(_normalize_max_workers(max_workers), len(fetch_requests))
+        ordered_rows: list[tuple[object, dict[str, object], str | None, dict[str, object]] | None] = [
+            None
+        ] * total_requests
+        completed_count = 0
         with ThreadPoolExecutor(max_workers=worker_limit) as executor:
-            fetched_rows = list(executor.map(fetch_one, fetch_requests))
+            future_to_pos = {
+                executor.submit(fetch_one, req): pos
+                for pos, req in enumerate(fetch_requests)
+            }
+            for future in as_completed(future_to_pos):
+                pos = future_to_pos[future]
+                ordered_rows[pos] = future.result()
+                completed_count += 1
+                if progress_callback is not None:
+                    try:
+                        progress_callback(completed_count, total_requests)
+                    except Exception:
+                        pass
+        fetched_rows = [row for row in ordered_rows if row is not None]
 
     for idx, features, error, metadata in fetched_rows:
         for flag in str(metadata.get("daily_quality_flags") or "").split(";"):
@@ -149,6 +225,8 @@ def enrich_daily_features(
             daily_errors.append(error)
         else:
             success_count += 1
+            if metadata.get("daily_aligned"):
+                aligned_count += 1
             source_name = str(metadata.get("daily_source") or "unknown")
             daily_source_counts[source_name] = daily_source_counts.get(source_name, 0) + 1
             order_notes = metadata.get("daily_source_order_notes", [])
@@ -170,6 +248,8 @@ def enrich_daily_features(
     result.attrs["daily_quality_flag_counts"] = daily_quality_flag_counts
     result.attrs["daily_source_order_notes"] = daily_source_order_notes
     result.attrs["daily_source_health"] = daily_source_health
+    result.attrs["daily_aligned_count"] = aligned_count
+    result.attrs["daily_as_of_date"] = normalized_as_of
     return result
 
 
@@ -731,7 +811,7 @@ def _fetch_daily_tencent(code: str, *, lookback_days: int) -> pd.DataFrame:
     """
     symbol = _to_tencent_code(code)
     count = max(int(lookback_days), 30)
-    response = requests.get(
+    response = _http_get(
         "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
         params={"param": f"{symbol},day,,,{count},qfq"},
         headers={"User-Agent": "Mozilla/5.0"},
@@ -784,7 +864,7 @@ def _fetch_daily_sina(code: str, *, lookback_days: int) -> pd.DataFrame:
     """
     symbol = _to_tencent_code(code)
     count = max(int(lookback_days), 30)
-    response = requests.get(
+    response = _http_get(
         "https://quotes.sina.cn/cn/api/openapi.php/CN_MarketDataService.getKLineData",
         params={"symbol": symbol, "scale": 240, "ma": "no", "datalen": count},
         headers={"User-Agent": "Mozilla/5.0"},

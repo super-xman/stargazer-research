@@ -10,10 +10,12 @@
 3. 保存分析结果到数据库
 """
 
+import json
 import logging
 import copy
 import uuid
-from typing import Optional, Dict, Any, Callable, List
+from datetime import datetime, timedelta
+from typing import Optional, Dict, Any, Callable, List, Tuple
 
 from src.repositories.analysis_repo import AnalysisRepository
 from src.report_language import (
@@ -69,11 +71,277 @@ class AnalysisService:
     封装股票分析相关的业务逻辑
     """
     
+    _REUSE_RECENT_WINDOW_SECONDS = 600.0
+
     def __init__(self):
         """初始化分析服务"""
         self.repo = AnalysisRepository()
         self.last_error: Optional[str] = None
-    
+
+    @staticmethod
+    def _normalize_skills_signature(skills: Optional[List[str]]) -> Tuple[str, ...]:
+        if not skills:
+            return ()
+        return tuple(sorted({s.strip() for s in skills if isinstance(s, str) and s.strip()}))
+
+    @staticmethod
+    def _extract_record_skills(record: Any) -> Tuple[str, ...]:
+        from src.services.history_service import HistoryService
+
+        extracted = HistoryService._extract_analysis_skills(getattr(record, "context_snapshot", None))
+        return AnalysisService._normalize_skills_signature(extracted)
+
+    def _try_reuse_cached_report(
+        self,
+        *,
+        stock_code: str,
+        skills: Optional[List[str]],
+        report_type: str,
+        report_language: Optional[str],
+        query_id: str,
+        trace_id: str,
+        progress_callback: Optional[Callable[[int, str], None]] = None,
+        now: Optional[datetime] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Reuse the latest same-strategy report when either:
+        1. The same stock + strategy was analyzed within the last 10 minutes, OR
+        2. The stock's specific market (CN/HK/US/JP/KR/TW) is currently closed
+           (postmarket / non-trading / premarket) AND a same-strategy report was
+           already produced after that market's latest session close.
+        """
+        clean_code = str(stock_code or "").strip()
+        if not clean_code or clean_code.upper() == "MARKET":
+            return None
+
+        from data_provider.base import normalize_stock_code
+        from src.core.trading_calendar import (
+            MarketPhase,
+            build_market_phase_context,
+            get_market_for_stock,
+        )
+
+        normalized_code = normalize_stock_code(clean_code) or clean_code
+        candidate_codes = [normalized_code]
+        if clean_code not in candidate_codes:
+            candidate_codes.append(clean_code)
+
+        records: List[Any] = []
+        seen_ids: set[Any] = set()
+        for candidate in candidate_codes:
+            for item in self.repo.get_list(code=candidate, days=7, limit=30) or []:
+                rec_id = getattr(item, "id", None)
+                key = rec_id if rec_id is not None else id(item)
+                if key in seen_ids:
+                    continue
+                seen_ids.add(key)
+                records.append(item)
+
+        if not records:
+            return None
+
+        requested_sig = self._normalize_skills_signature(skills)
+        matching_records = []
+        for rec in records:
+            if self._extract_record_skills(rec) != requested_sig:
+                continue
+            if getattr(rec, "created_at", None) is None:
+                continue
+            has_content = bool(
+                getattr(rec, "raw_result", None)
+                or getattr(rec, "analysis_summary", None)
+                or getattr(rec, "operation_advice", None)
+            )
+            if not has_content:
+                continue
+            matching_records.append(rec)
+
+        if not matching_records:
+            return None
+
+        matching_records.sort(
+            key=lambda r: getattr(r, "created_at", datetime.min),
+            reverse=True,
+        )
+        latest = matching_records[0]
+        rec_created_at: datetime = latest.created_at
+
+        now_aware = (
+            now.astimezone()
+            if isinstance(now, datetime) and now.tzinfo is not None
+            else (now.replace(tzinfo=datetime.now().astimezone().tzinfo) if isinstance(now, datetime) else datetime.now().astimezone())
+        )
+        rec_aware = (
+            rec_created_at.astimezone()
+            if rec_created_at.tzinfo is not None
+            else rec_created_at.replace(tzinfo=now_aware.tzinfo)
+        )
+
+        reused_reason: Optional[str] = None
+        age_seconds = (now_aware - rec_aware).total_seconds()
+        if 0 <= age_seconds <= self._REUSE_RECENT_WINDOW_SECONDS:
+            reused_reason = "recent_10m"
+        else:
+            market = get_market_for_stock(normalized_code) or get_market_for_stock(clean_code)
+            if market:
+                now_phase_ctx = build_market_phase_context(market=market, current_time=now_aware)
+                closed_phases = (
+                    MarketPhase.POSTMARKET,
+                    MarketPhase.NON_TRADING,
+                    MarketPhase.PREMARKET,
+                )
+                if now_phase_ctx.phase in closed_phases:
+                    rec_phase_ctx = build_market_phase_context(market=market, current_time=rec_aware)
+                    if (
+                        rec_phase_ctx.phase in closed_phases
+                        and rec_phase_ctx.effective_daily_bar_date == now_phase_ctx.effective_daily_bar_date
+                    ):
+                        reused_reason = "market_closed"
+
+        if not reused_reason:
+            return None
+
+        logger.info(
+            "[AnalysisService] Reusing cached same-strategy report: code=%s skills=%s reason=%s record_id=%s",
+            normalized_code,
+            list(requested_sig),
+            reused_reason,
+            getattr(latest, "id", None),
+        )
+        if progress_callback is not None:
+            try:
+                msg = (
+                    "已复用 10 分钟内同策略研报"
+                    if reused_reason == "recent_10m"
+                    else "当前市场已收盘，已复用最新同策略研报"
+                )
+                progress_callback(99, msg)
+            except Exception:
+                pass
+        return self._build_cached_analysis_response(
+            record=latest,
+            query_id=query_id,
+            trace_id=trace_id,
+            report_type=report_type,
+            report_language=report_language,
+            reused_reason=reused_reason,
+        )
+
+    def _build_cached_analysis_response(
+        self,
+        *,
+        record: Any,
+        query_id: str,
+        trace_id: str,
+        report_type: str,
+        report_language: Optional[str],
+        reused_reason: str,
+    ) -> Dict[str, Any]:
+        raw_payload: Dict[str, Any] = {}
+        raw_str = getattr(record, "raw_result", None)
+        if isinstance(raw_str, str) and raw_str.strip():
+            try:
+                parsed = json.loads(raw_str)
+                if isinstance(parsed, dict):
+                    raw_payload = parsed
+            except Exception:
+                raw_payload = {}
+        elif isinstance(raw_str, dict):
+            raw_payload = dict(raw_str)
+
+        ctx_snapshot = None
+        ctx_raw = getattr(record, "context_snapshot", None)
+        if isinstance(ctx_raw, str) and ctx_raw.strip():
+            try:
+                parsed_ctx = json.loads(ctx_raw)
+                if isinstance(parsed_ctx, dict):
+                    ctx_snapshot = parsed_ctx
+            except Exception:
+                ctx_snapshot = None
+        elif isinstance(ctx_raw, dict):
+            ctx_snapshot = dict(ctx_raw)
+
+        lang = normalize_report_language(
+            report_language or raw_payload.get("report_language") or "zh"
+        )
+        code = getattr(record, "code", None) or raw_payload.get("code") or ""
+        stock_name = get_localized_stock_name(
+            getattr(record, "name", None) or raw_payload.get("name"),
+            code,
+            lang,
+        )
+        sentiment_score = getattr(record, "sentiment_score", None)
+        if sentiment_score is None:
+            sentiment_score = raw_payload.get("sentiment_score")
+        operation_advice = getattr(record, "operation_advice", None) or raw_payload.get("operation_advice")
+        trend_prediction = getattr(record, "trend_prediction", None) or raw_payload.get("trend_prediction")
+        analysis_summary = getattr(record, "analysis_summary", None) or raw_payload.get("analysis_summary")
+        sentiment_label = get_sentiment_label(sentiment_score, lang) if sentiment_score is not None else None
+        action_fields = build_action_fields(
+            operation_advice=operation_advice,
+            explicit_action=raw_payload.get("action"),
+            report_type=report_type,
+            report_language=lang,
+            sentiment_score=sentiment_score,
+            guardrail_reason=raw_payload.get("guardrail_reason"),
+            align_with_score=True,
+        )
+        market_phase_summary = extract_market_phase_summary(ctx_snapshot)
+        reused_query_id = getattr(record, "query_id", None) or query_id
+        reused_report_id = getattr(record, "id", None)
+
+        report = {
+            "meta": {
+                "query_id": reused_query_id,
+                "trace_id": trace_id,
+                "stock_code": code,
+                "stock_name": stock_name,
+                "report_type": getattr(record, "report_type", None) or report_type,
+                "report_language": lang,
+                "current_price": getattr(record, "current_price", None),
+                "change_pct": getattr(record, "change_pct", None),
+                "model_used": getattr(record, "model_used", None) or raw_payload.get("model_used"),
+                "market_phase_summary": market_phase_summary,
+                "asset_type": asset_type_from_canonical_code(code),
+                "reused_cached_report": True,
+                "reused_reason": reused_reason,
+                "reused_report_id": reused_report_id,
+            },
+            "summary": {
+                "analysis_summary": analysis_summary,
+                "operation_advice": localize_operation_advice(operation_advice, lang) if operation_advice else None,
+                "action": action_fields["action"],
+                "action_label": action_fields["action_label"],
+                "trend_prediction": localize_trend_prediction(trend_prediction, lang) if trend_prediction else None,
+                "sentiment_score": sentiment_score,
+                "sentiment_label": sentiment_label,
+            },
+            "strategy": {
+                "ideal_buy": getattr(record, "ideal_buy", None),
+                "secondary_buy": getattr(record, "secondary_buy", None),
+                "stop_loss": getattr(record, "stop_loss", None),
+                "take_profit": getattr(record, "take_profit", None),
+            },
+            "details": {
+                "news_summary": getattr(record, "news_summary", None) or raw_payload.get("news_summary"),
+                "technical_analysis": getattr(record, "technical_analysis", None) or raw_payload.get("technical_analysis"),
+                "fundamental_analysis": getattr(record, "fundamental_analysis", None) or raw_payload.get("fundamental_analysis"),
+                "risk_warning": raw_payload.get("risk_warning"),
+                **({"raw_result": raw_payload} if raw_payload else {}),
+            },
+        }
+        return {
+            "query_id": reused_query_id,
+            "trace_id": trace_id,
+            "stock_code": code,
+            "stock_name": stock_name,
+            "report": report,
+            "reused_cached_report": True,
+            "reused_reason": reused_reason,
+            "reused_report_id": reused_report_id,
+            "reused_query_id": reused_query_id,
+        }
+
     def analyze_stock(
         self,
         stock_code: str,
@@ -89,6 +357,7 @@ class AnalysisService:
         portfolio_context: Optional[Dict[str, Any]] = None,
         report_language: Optional[str] = None,
         analysis_target: Optional[Any] = None,
+        allow_cached_reuse: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """
         执行股票分析
@@ -120,6 +389,27 @@ class AnalysisService:
             if query_id is None:
                 query_id = uuid.uuid4().hex
             effective_trace_id = trace_id or query_id
+
+            if allow_cached_reuse and not force_refresh:
+                try:
+                    reused = self._try_reuse_cached_report(
+                        stock_code=stock_code,
+                        skills=skills,
+                        report_type=report_type,
+                        report_language=report_language,
+                        query_id=query_id,
+                        trace_id=effective_trace_id,
+                        progress_callback=progress_callback,
+                    )
+                    if reused is not None:
+                        return reused
+                except Exception as reuse_exc:
+                    logger.debug(
+                        "[AnalysisService] Cached report reuse check failed (fail-open): code=%s err=%s",
+                        stock_code,
+                        reuse_exc,
+                    )
+
             diag_token = None
             if get_current_diagnostic_context() is None:
                 diag_token = activate_run_diagnostic_context(

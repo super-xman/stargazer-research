@@ -67,10 +67,14 @@ class BacktestRepository:
             query = select(AnalysisHistory).where(and_(*conditions))
 
             if not force:
+                # Only skip records already completed for this window/engine;
+                # previously insufficient or errored evaluations are automatically
+                # retried once newer daily bars become available.
                 existing_ids = select(BacktestResult.analysis_history_id).where(
                     and_(
                         BacktestResult.eval_window_days == eval_window_days,
                         BacktestResult.engine_version == engine_version,
+                        BacktestResult.eval_status == "completed",
                     )
                 )
                 query = query.where(AnalysisHistory.id.not_in(existing_ids))
@@ -148,21 +152,19 @@ class BacktestRepository:
 
         with self.db.get_session() as session:
             try:
-                if replace_existing:
-                    analysis_ids = sorted({r.analysis_history_id for r in results if r.analysis_history_id is not None})
-                    key_pairs = sorted({(r.eval_window_days, r.engine_version) for r in results})
+                analysis_ids = sorted({r.analysis_history_id for r in results if r.analysis_history_id is not None})
+                key_pairs = sorted({(r.eval_window_days, r.engine_version) for r in results})
 
-                    if analysis_ids and key_pairs:
-                        for window_days, engine_version in key_pairs:
-                            session.execute(
-                                delete(BacktestResult).where(
-                                    and_(
-                                        BacktestResult.analysis_history_id.in_(analysis_ids),
-                                        BacktestResult.eval_window_days == window_days,
-                                        BacktestResult.engine_version == engine_version,
-                                    )
-                                )
-                            )
+                if analysis_ids and key_pairs:
+                    for window_days, engine_version in key_pairs:
+                        del_conditions = [
+                            BacktestResult.analysis_history_id.in_(analysis_ids),
+                            BacktestResult.eval_window_days == window_days,
+                            BacktestResult.engine_version == engine_version,
+                        ]
+                        if not replace_existing:
+                            del_conditions.append(BacktestResult.eval_status != "completed")
+                        session.execute(delete(BacktestResult).where(and_(*del_conditions)))
 
                 session.add_all(results)
                 session.commit()
@@ -176,8 +178,10 @@ class BacktestRepository:
         self,
         *,
         code: Optional[str],
+        codes: Optional[List[str]] = None,
         eval_window_days: Optional[int] = None,
         engine_version: Optional[str] = None,
+        eval_status: Optional[str] = None,
         analysis_date_from: Optional[date] = None,
         analysis_date_to: Optional[date] = None,
         days: Optional[int],
@@ -188,8 +192,10 @@ class BacktestRepository:
         with self.db.get_session() as session:
             conditions = self._build_result_conditions(
                 code=code,
+                codes=codes,
                 eval_window_days=eval_window_days,
                 engine_version=engine_version,
+                eval_status=eval_status,
                 analysis_date_from=analysis_date_from,
                 analysis_date_to=analysis_date_to,
                 days=days,
@@ -227,8 +233,10 @@ class BacktestRepository:
         self,
         *,
         code: Optional[str],
+        codes: Optional[List[str]] = None,
         eval_window_days: Optional[int] = None,
         engine_version: Optional[str] = None,
+        eval_status: Optional[str] = None,
         analysis_date_from: Optional[date] = None,
         analysis_date_to: Optional[date] = None,
         days: Optional[int],
@@ -239,8 +247,10 @@ class BacktestRepository:
         with self.db.get_session() as session:
             conditions = self._build_result_conditions(
                 code=code,
+                codes=codes,
                 eval_window_days=eval_window_days,
                 engine_version=engine_version,
+                eval_status=eval_status,
                 analysis_date_from=analysis_date_from,
                 analysis_date_to=analysis_date_to,
                 days=days,
@@ -269,8 +279,10 @@ class BacktestRepository:
         self,
         *,
         code: Optional[str],
+        codes: Optional[List[str]] = None,
         eval_window_days: Optional[int] = None,
         engine_version: Optional[str] = None,
+        eval_status: Optional[str] = None,
         analysis_date_from: Optional[date] = None,
         analysis_date_to: Optional[date] = None,
         days: Optional[int] = None,
@@ -279,8 +291,10 @@ class BacktestRepository:
         with self.db.get_session() as session:
             conditions = self._build_result_conditions(
                 code=code,
+                codes=codes,
                 eval_window_days=eval_window_days,
                 engine_version=engine_version,
+                eval_status=eval_status,
                 analysis_date_from=analysis_date_from,
                 analysis_date_to=analysis_date_to,
                 days=days,
@@ -296,12 +310,88 @@ class BacktestRepository:
                 query = query.limit(limit)
             return list(session.execute(query).all())
 
+    def list_results_with_context_and_type(
+        self,
+        *,
+        code: Optional[str],
+        codes: Optional[List[str]] = None,
+        eval_window_days: Optional[int] = None,
+        engine_version: Optional[str] = None,
+        eval_status: Optional[str] = None,
+        analysis_date_from: Optional[date] = None,
+        analysis_date_to: Optional[date] = None,
+        days: Optional[int] = None,
+        limit: Optional[int] = None,
+    ) -> List[Tuple[BacktestResult, Optional[str], Optional[str]]]:
+        with self.db.get_session() as session:
+            conditions = self._build_result_conditions(
+                code=code,
+                codes=codes,
+                eval_window_days=eval_window_days,
+                engine_version=engine_version,
+                eval_status=eval_status,
+                analysis_date_from=analysis_date_from,
+                analysis_date_to=analysis_date_to,
+                days=days,
+            )
+            where_clause = and_(*conditions) if conditions else True
+            query = (
+                select(BacktestResult, AnalysisHistory.context_snapshot, AnalysisHistory.report_type)
+                .join(AnalysisHistory, AnalysisHistory.id == BacktestResult.analysis_history_id)
+                .where(where_clause)
+                .order_by(desc(BacktestResult.analysis_date), desc(BacktestResult.evaluated_at))
+            )
+            if limit is not None:
+                query = query.limit(limit)
+            return list(session.execute(query).all())
+
+    def get_pending_candidates(
+        self,
+        *,
+        code: Optional[str] = None,
+        codes: Optional[List[str]] = None,
+        eval_window_days: int,
+        engine_version: str,
+        limit: int = 20,
+    ) -> List[AnalysisHistory]:
+        """Return recent stock AnalysisHistory rows not yet completed for the given window."""
+        with self.db.get_session() as session:
+            conditions: List[object] = [
+                or_(
+                    AnalysisHistory.report_type.is_(None),
+                    AnalysisHistory.report_type != MARKET_REVIEW_REPORT_TYPE,
+                )
+            ]
+            if code:
+                conditions.extend(self._build_code_conditions(AnalysisHistory.code, code))
+            elif codes is not None:
+                conditions.extend(self._build_multi_code_conditions(AnalysisHistory.code, codes))
+
+            completed_or_errored_ids = select(BacktestResult.analysis_history_id).where(
+                and_(
+                    BacktestResult.eval_window_days == eval_window_days,
+                    BacktestResult.engine_version == engine_version,
+                    BacktestResult.eval_status.in_(("completed", "error")),
+                )
+            )
+            conditions.append(AnalysisHistory.id.not_in(completed_or_errored_ids))
+
+            query = (
+                select(AnalysisHistory)
+                .where(and_(*conditions))
+                .order_by(desc(AnalysisHistory.created_at))
+                .limit(limit)
+            )
+            return list(session.execute(query).scalars().all())
+
     def count_results(
         self,
         *,
         code: Optional[str],
+        codes: Optional[List[str]] = None,
         eval_window_days: Optional[int] = None,
         engine_version: Optional[str] = None,
+        eval_status: Optional[str] = None,
         analysis_date_from: Optional[date] = None,
         analysis_date_to: Optional[date] = None,
         days: Optional[int] = None,
@@ -310,8 +400,10 @@ class BacktestRepository:
         with self.db.get_session() as session:
             conditions = self._build_result_conditions(
                 code=code,
+                codes=codes,
                 eval_window_days=eval_window_days,
                 engine_version=engine_version,
+                eval_status=eval_status,
                 analysis_date_from=analysis_date_from,
                 analysis_date_to=analysis_date_to,
                 days=days,
@@ -328,8 +420,10 @@ class BacktestRepository:
         self,
         *,
         code: Optional[str],
+        codes: Optional[List[str]] = None,
         eval_window_days: Optional[int] = None,
         engine_version: Optional[str] = None,
+        eval_status: Optional[str] = None,
         analysis_date_from: Optional[date] = None,
         analysis_date_to: Optional[date] = None,
         days: Optional[int] = None,
@@ -338,8 +432,10 @@ class BacktestRepository:
         with self.db.get_session() as session:
             conditions = self._build_result_conditions(
                 code=code,
+                codes=codes,
                 eval_window_days=eval_window_days,
                 engine_version=engine_version,
+                eval_status=eval_status,
                 analysis_date_from=analysis_date_from,
                 analysis_date_to=analysis_date_to,
                 days=days,
@@ -500,8 +596,10 @@ class BacktestRepository:
     def _build_result_conditions(
         *,
         code: Optional[str],
+        codes: Optional[List[str]] = None,
         eval_window_days: Optional[int],
         engine_version: Optional[str],
+        eval_status: Optional[str] = None,
         analysis_date_from: Optional[date],
         analysis_date_to: Optional[date],
         days: Optional[int],
@@ -512,10 +610,14 @@ class BacktestRepository:
             conditions.append(BacktestRepository._strict_result_code_condition(code_candidates))
         elif code:
             conditions.extend(BacktestRepository._build_code_conditions(BacktestResult.code, code))
+        elif codes is not None:
+            conditions.extend(BacktestRepository._build_multi_code_conditions(BacktestResult.code, codes))
         if eval_window_days is not None:
             conditions.append(BacktestResult.eval_window_days == eval_window_days)
         if engine_version:
             conditions.append(BacktestResult.engine_version == engine_version)
+        if eval_status:
+            conditions.append(BacktestResult.eval_status == eval_status)
         if analysis_date_from is not None:
             conditions.append(BacktestResult.analysis_date >= analysis_date_from)
         if analysis_date_to is not None:
@@ -524,6 +626,22 @@ class BacktestRepository:
             cutoff = datetime.now() - timedelta(days=int(days))
             conditions.append(BacktestResult.evaluated_at >= cutoff)
         return conditions
+
+    @staticmethod
+    def _build_multi_code_conditions(column, codes: List[str]) -> List[object]:
+        cleaned = [str(item).strip() for item in codes if str(item).strip()]
+        if not cleaned:
+            return [column.in_([])]
+        clauses: List[object] = []
+        for item in dict.fromkeys(cleaned):
+            sub = BacktestRepository._build_code_conditions(column, item)
+            if sub:
+                clauses.extend(sub)
+        if not clauses:
+            return [column.in_([])]
+        if len(clauses) == 1:
+            return clauses
+        return [or_(*clauses)]
 
     @staticmethod
     def _strict_result_code_condition(code_candidates: Tuple[str, ...]):

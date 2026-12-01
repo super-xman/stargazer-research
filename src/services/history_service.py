@@ -430,25 +430,142 @@ class HistoryService:
         normalized = region.strip() if isinstance(region, str) else ""
         return normalized or None
 
+    @staticmethod
+    def _extract_analysis_skills(context_snapshot: Any) -> Optional[List[str]]:
+        snapshot = parse_json_field(context_snapshot)
+        if not isinstance(snapshot, dict):
+            return None
+        raw_skills = snapshot.get("skills")
+        if not raw_skills and isinstance(snapshot.get("enhanced_context"), dict):
+            raw_skills = snapshot["enhanced_context"].get("skills")
+        if not isinstance(raw_skills, list):
+            return None
+        cleaned = [str(item).strip() for item in raw_skills if isinstance(item, str) and item.strip()]
+        return cleaned or None
+
+    _LEGACY_MARKET_REVIEW_ADVICE_PLACEHOLDERS = frozenset(
+        {"查看复盘", "View review", "리뷰 보기"}
+    )
+    _GENERIC_MARKET_REVIEW_TITLE_RE = re.compile(
+        r"^(?:(?:\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?\s*)?(?:🎯\s*)?(?:大盘复盘|市场复盘|Market\s*Review|시황\s*리뷰)(?:报告)?|(?:[一二三四五六七八九十\d]+[、.．)\s]+)?(?:盘面总览|市场概览|指数表现|今日盘面|板块表现|市场综述|核心结论))$",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _enrich_market_review_fields(
+        cls,
+        record,
+        context_snapshot: Any,
+        analysis_summary: Optional[str],
+    ) -> Dict[str, Any]:
+        snapshot = parse_json_field(context_snapshot)
+        primary_light: Optional[Dict[str, Any]] = None
+        if isinstance(snapshot, dict):
+            snapshots = snapshot.get("market_light_snapshots")
+            region_str = str(snapshot.get("market_review_region") or "")
+            region_tokens = [
+                tok.strip().lower() for tok in region_str.split(",") if tok.strip()
+            ]
+            if isinstance(snapshots, dict) and snapshots:
+                for preferred in [*region_tokens, "cn", "us", "hk"]:
+                    cand = snapshots.get(preferred)
+                    if isinstance(cand, dict):
+                        primary_light = cand
+                        break
+                if primary_light is None:
+                    for cand in snapshots.values():
+                        if isinstance(cand, dict):
+                            primary_light = cand
+                            break
+            if primary_light is None:
+                payload = snapshot.get("market_review_payload")
+                if isinstance(payload, dict) and isinstance(payload.get("market_light"), dict):
+                    primary_light = payload["market_light"]
+
+        sentiment_score = getattr(record, "sentiment_score", None)
+        operation_advice = getattr(record, "operation_advice", None)
+        trend_prediction = getattr(record, "trend_prediction", None)
+        resolved_summary = analysis_summary
+
+        if isinstance(primary_light, dict):
+            raw_advice = str(operation_advice or "").strip()
+            is_legacy_advice = raw_advice in cls._LEGACY_MARKET_REVIEW_ADVICE_PLACEHOLDERS
+            label = str(primary_light.get("label") or "").strip()
+            if label and (not raw_advice or is_legacy_advice):
+                operation_advice = label
+
+            raw_score = primary_light.get("score")
+            if (
+                raw_score is not None
+                and not isinstance(raw_score, bool)
+                and (sentiment_score is None or (sentiment_score == 50 and is_legacy_advice))
+            ):
+                try:
+                    sentiment_score = max(0, min(100, int(float(raw_score))))
+                except (TypeError, ValueError):
+                    pass
+
+            temp_label = str(primary_light.get("temperature_label") or "").strip()
+            if temp_label and str(trend_prediction or "").strip() in {
+                "",
+                "大盘复盘",
+                "Market review",
+                "시황 리뷰",
+            }:
+                trend_prediction = temp_label
+
+            clean_summary = str(resolved_summary or "").strip()
+            if not clean_summary or cls._GENERIC_MARKET_REVIEW_TITLE_RE.match(clean_summary):
+                reasons = primary_light.get("reasons")
+                first_reason = (
+                    str(reasons[0]).strip()
+                    if isinstance(reasons, list) and reasons and str(reasons[0] or "").strip()
+                    else ""
+                )
+                guidance = str(primary_light.get("guidance") or "").strip()
+                light_summary = " · ".join(
+                    [part for part in (first_reason, guidance) if part]
+                )
+                if light_summary:
+                    resolved_summary = light_summary
+
+        return {
+            "sentiment_score": sentiment_score,
+            "operation_advice": operation_advice,
+            "trend_prediction": trend_prediction,
+            "analysis_summary": resolved_summary,
+        }
+
     def _record_to_list_item_dict(self, record) -> Dict[str, Any]:
         raw_result = parse_json_field(getattr(record, "raw_result", None))
         model_used = raw_result.get("model_used") if isinstance(raw_result, dict) else None
         display_code = self._display_stock_code(record.code)
-        market_fields = self._extract_history_market_fields(
-            getattr(record, "context_snapshot", None)
-        )
+        context_snapshot = getattr(record, "context_snapshot", None)
+        market_fields = self._extract_history_market_fields(context_snapshot)
         market_phase_summary = self._display_market_phase_summary(
             record.code,
-            getattr(record, "context_snapshot", None),
+            context_snapshot,
         )
         action_fields = self._decision_action_fields_for_record(record, raw_result)
         analysis_summary = record.analysis_summary
+        sentiment_score = record.sentiment_score
+        operation_advice = record.operation_advice
+        trend_prediction = record.trend_prediction
         if getattr(record, "report_type", None) == "market_review":
             market_review_content = self._extract_market_review_content(record, raw_result)
             analysis_summary = self._market_review_summary(
                 record.analysis_summary,
                 market_review_content,
             )
+            enriched = self._enrich_market_review_fields(
+                record,
+                context_snapshot,
+                analysis_summary,
+            )
+            sentiment_score = enriched["sentiment_score"]
+            operation_advice = enriched["operation_advice"]
+            trend_prediction = enriched["trend_prediction"]
+            analysis_summary = enriched["analysis_summary"]
 
         return {
             "id": record.id,
@@ -456,16 +573,15 @@ class HistoryService:
             "stock_code": display_code,
             "stock_name": record.name,
             "report_type": record.report_type,
-            "region": self._extract_market_review_region(
-                getattr(record, "context_snapshot", None)
-            ),
-            "trend_prediction": record.trend_prediction,
+            "region": self._extract_market_review_region(context_snapshot),
+            "trend_prediction": trend_prediction,
             "analysis_summary": analysis_summary,
-            "sentiment_score": record.sentiment_score,
-            "operation_advice": record.operation_advice,
+            "sentiment_score": sentiment_score,
+            "operation_advice": operation_advice,
             "action": action_fields["action"],
             "action_label": action_fields["action_label"],
             "model_used": normalize_model_used(model_used),
+            "skills": self._extract_analysis_skills(getattr(record, "context_snapshot", None)),
             "created_at": self._serialize_created_at(record.created_at),
             "market_phase_summary": market_phase_summary,
             "asset_type": self._asset_type_for_record(record),
@@ -772,12 +888,24 @@ class HistoryService:
 
         market_review_content = None
         analysis_summary = record.analysis_summary
+        sentiment_score = record.sentiment_score
+        operation_advice = record.operation_advice
+        trend_prediction = record.trend_prediction
         if getattr(record, "report_type", None) == "market_review":
             market_review_content = self._extract_market_review_content(record, raw_result)
             analysis_summary = self._market_review_summary(
                 record.analysis_summary,
                 market_review_content,
             )
+            enriched = self._enrich_market_review_fields(
+                record,
+                context_snapshot,
+                analysis_summary,
+            )
+            sentiment_score = enriched["sentiment_score"]
+            operation_advice = enriched["operation_advice"]
+            trend_prediction = enriched["trend_prediction"]
+            analysis_summary = enriched["analysis_summary"]
 
         action_fields = self._decision_action_fields_for_record(record, raw_result)
         display_code = self._display_stock_code(record.code)
@@ -791,13 +919,14 @@ class HistoryService:
             "report_type": record.report_type,
             "created_at": self._serialize_created_at(record.created_at),
             "model_used": model_used,
+            "skills": self._extract_analysis_skills(context_snapshot),
             "analysis_summary": analysis_summary,
-            "operation_advice": record.operation_advice,
+            "operation_advice": operation_advice,
             "action": action_fields["action"],
             "action_label": action_fields["action_label"],
-            "trend_prediction": record.trend_prediction,
-            "sentiment_score": record.sentiment_score,
-            "sentiment_label": self._get_sentiment_label(record.sentiment_score or 50),
+            "trend_prediction": trend_prediction,
+            "sentiment_score": sentiment_score,
+            "sentiment_label": self._get_sentiment_label(sentiment_score or 50),
             "ideal_buy": sniper_points.get("ideal_buy"),
             "secondary_buy": sniper_points.get("secondary_buy"),
             "stop_loss": sniper_points.get("stop_loss"),

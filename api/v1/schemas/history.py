@@ -47,6 +47,10 @@ class HistoryItem(BaseModel):
         None,
         description="分析历史记录中的模型快照，仅用于展示历史元数据；不参与模型配置或运行时路由决策",
     )
+    skills: Optional[List[str]] = Field(
+        None,
+        description="本次分析激活的策略框架 ID 列表（从历史上下文快照提取，仅用于展示）",
+    )
     market_phase_summary: Optional[MarketPhaseSummary] = Field(
         None,
         description="本次分析市场阶段低敏摘要",
@@ -148,6 +152,10 @@ class ReportMeta(BaseModel):
     model_used: Optional[str] = Field(
         None,
         description="历史报告元数据中的模型快照，仅用于展示；不参与运行时模型调用路径或配置路由",
+    )
+    skills: Optional[List[str]] = Field(
+        None,
+        description="本次分析激活的策略框架 ID 列表（仅用于展示）",
     )
     market_phase_summary: Optional[MarketPhaseSummary] = Field(
         None,

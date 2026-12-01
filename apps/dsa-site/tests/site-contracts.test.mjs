@@ -117,7 +117,6 @@ test('astro.config.mjs preserves legacy dsa_page redirects and valid sidebar slu
     '/docs/source-docs-deploy-md',
     '/docs/source-docs-deploy-webui-cloud-md',
     '/docs/source-docs-docker-zeabur-deployment-md',
-    '/docs/source-docs-desktop-package-md',
     '/docs/source-docs-llm-config-guide-md',
     '/docs/source-docs-llm-providers-md',
     '/docs/source-docs-notifications-md',
